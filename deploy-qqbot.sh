@@ -10,7 +10,8 @@
 # 用法：
 #   QQ_NUMBER=501962981 API_KEY=sk-xxx bash deploy-qqbot.sh
 #   MODEL=deepseek-chat 可选，留空则自动从 /v1/models 里挑
-#   UPDATE=1 重装 qq-agent 代码（保留 data/ 配置与存档）
+#   从检出的 big_fat_whale 仓库运行，或将 AGENT_SOURCE 指向对应 qq-agent 目录
+#   UPDATE=1 更新 qq-agent（先安装和验证依赖，保留 data/ 配置与存档）
 #   FORCE_CONFIG=1 覆盖已存在的 config.json（会丢控制台里改过的设置）
 #
 # 幂等：重复执行只补缺失的部分，不会重复下载/装机。
@@ -22,11 +23,13 @@ API_KEY="${API_KEY:-}"
 API_BASE_URL="${API_BASE_URL:-https://api.deepseek.com/v1}"
 MODEL="${MODEL:-}"
 GH_PROXY="${GH_PROXY:-https://ghfast.top/}"          # GitHub 加速前缀；国内服务器直连 github 常被重置
-NODE_MIRROR="${NODE_MIRROR:-https://registry.npmmirror.com/-/binary/node}"
-NPM_REGISTRY="${NPM_REGISTRY:-https://registry.npmmirror.com}"
+NODE_MIRROR="${NODE_MIRROR:-https://nodejs.org/dist}"
+NPM_REGISTRY="${NPM_REGISTRY:-https://registry.npmjs.org}"
 AGENT_DIR="${AGENT_DIR:-/opt/qq-agent}"
 UPDATE="${UPDATE:-0}"
 FORCE_CONFIG="${FORCE_CONFIG:-0}"
+CHECKOUT="$(cd "$(dirname "${BASH_SOURCE[0]:-./deploy-qqbot.sh}")" && pwd)"
+AGENT_SOURCE="${AGENT_SOURCE:-$CHECKOUT/qq-agent}"
 
 HOME_DIR="${HOME:-/root}"
 NAPCAT_BASE="$HOME_DIR/Napcat"
@@ -50,12 +53,24 @@ fetch() {
 # ---------------------------------------------------------------- 0. 预检
 log "0/8 预检"
 [ "$(id -u)" -eq 0 ] || die "请用 root 执行（sudo -i 后重跑）"
+[[ "$QQ_NUMBER" =~ ^[0-9]+$ ]] || die "QQ_NUMBER 必须是数字"
+[[ -n "$PY" ]] || die "需要 python3"
+if [[ ! -f "$AGENT_DIR/src/server.js" || "$UPDATE" == 1 ]]; then
+  [[ -f "$AGENT_SOURCE/src/server.js" && -f "$AGENT_SOURCE/package-lock.json" ]] \
+    || die "需要 big_fat_whale 的源码和锁文件，请设置 AGENT_SOURCE"
+fi
+if [[ ! -f "$AGENT_DIR/data/config.json" || "$FORCE_CONFIG" == 1 ]]; then
+  [[ -n "$API_KEY" ]] || die "初始化配置需要 API_KEY"
+fi
 arch="$(uname -m)"
 case "$arch" in
   x86_64)  NODE_ARCH=x64 ;;
   aarch64|arm64) NODE_ARCH=arm64 ;;
   *) die "不支持的架构：$arch" ;;
 esac
+mkdir -p "$AGENT_DIR"
+exec 9>"$AGENT_DIR/.deploy.lock"
+flock -n 9 || die "另一次部署仍在运行"
 ok "架构 $arch → node-$NODE_ARCH"
 awk -F: '/^PRETTY_NAME/{print "  系统: "$2}' /etc/os-release 2>/dev/null || true
 mem_kb=$(awk '/MemTotal/{print $2}' /proc/meminfo)
@@ -175,16 +190,18 @@ node_major="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 
 if [ "${node_major:-0}" -ge 20 ]; then
   ok "已有 node $(node -v)，跳过"
 else
-  cd /tmp
-  got=0
-  for v in v22.14.0 v22.13.0 v22.12.0 v20.18.1; do
-    url="$NODE_MIRROR/$v/node-$v-linux-$NODE_ARCH.tar.xz"
-    if curl -fsSL --max-time 300 -o node.tar.xz "$url"; then got=1; ok "下载 $v"; break; fi
-    warn "没有 $v，换下一个"
-  done
-  [ "$got" = 1 ] || die "Node 二进制下载全失败（换 NODE_MIRROR）"
-  rm -rf /usr/local/lib/node-standalone
-  tar -xJf node.tar.xz -C /usr/local --strip-components=1
+  node_stage=$(mktemp -d)
+  (
+    trap 'rm -rf -- "$node_stage"' EXIT
+    version=v22.14.0
+    archive="node-$version-linux-$NODE_ARCH.tar.xz"
+    cd "$node_stage"
+    curl -fsSL --max-time 300 -o "$archive" "$NODE_MIRROR/$version/$archive" &&
+    curl -fsSL --max-time 30 -o checksums "https://nodejs.org/dist/$version/SHASUMS256.txt" &&
+    awk -v file="$archive" '$2 == file { print; found=1 } END { if (!found) exit 1 }' checksums > archive.sha256 &&
+    sha256sum -c archive.sha256 &&
+    tar -xJf "$archive" -C /usr/local --strip-components=1
+  ) || die "Node.js 下载或校验失败"
   hash -r
   node -v >/dev/null || die "node 解压后仍不可用"
   ok "node $(node -v) / npm $(npm -v)"
@@ -193,29 +210,57 @@ fi
 # ---------------------------------------------------------------- 5. qq-agent
 log "5/8 qq-agent 本体"
 mkdir -p "$AGENT_DIR"
-if [ -f "$AGENT_DIR/src/server.js" ] && [ "$UPDATE" != 1 ]; then
-  ok "代码已存在，跳过下载（要更新：UPDATE=1）"
+if [[ -f "$AGENT_DIR/src/server.js" && "$UPDATE" != 1 ]]; then
+  [[ -d "$AGENT_DIR/node_modules/ws" ]] || die "现有依赖不完整，请用 UPDATE=1 重建"
+  ok "代码与依赖已存在（要更新：UPDATE=1）"
 else
-  [ -f "$AGENT_DIR/src/server.js" ] && cp -a "$AGENT_DIR/data" /tmp/qqagent-data-backup 2>/dev/null || true
-  rm -rf /tmp/qqagent-src && mkdir -p /tmp/qqagent-src
-  fetch "https://github.com/lyyde599/qq-agent/archive/refs/heads/main.tar.gz" /tmp/qq-agent.tar.gz \
-    || die "下载 qq-agent 失败"
-  tar xzf /tmp/qq-agent.tar.gz -C /tmp/qqagent-src --strip-components=1
-  rm -rf "$AGENT_DIR/src" "$AGENT_DIR/ui" "$AGENT_DIR/electron" "$AGENT_DIR/scripts" "$AGENT_DIR/test" "$AGENT_DIR/assets"
-  cp -a /tmp/qqagent-src/. "$AGENT_DIR/"
-  [ -d /tmp/qqagent-data-backup ] && cp -a /tmp/qqagent-data-backup/. "$AGENT_DIR/data/" || true
-  ok "代码已就位：$AGENT_DIR"
+  # 安装和语法校验完成后才暂停服务，保证失败时原代码仍可用。
+  stage=$(mktemp -d "$AGENT_DIR/.deploy.XXXXXX")
+  trap 'rm -rf -- "$stage"' EXIT
+  NPM_REGISTRY="$NPM_REGISTRY" bash "$CHECKOUT/tools/stage-agent-release.sh" "$AGENT_SOURCE" "$stage"
+
+  # 保留配置、消息和运行状态。重命名发生在同一文件系统。
+  was_running=0
+  if systemctl is-active --quiet qqbot.service; then
+    systemctl stop qqbot.service
+    was_running=1
+  fi
+  previous=$(mktemp -d "$AGENT_DIR/.rollback.XXXXXX")
+  if ! "$PY" - "$stage" "$AGENT_DIR" "$previous" <<'PY_SWAP'
+import os
+from pathlib import Path
+import sys
+
+stage, live, backup = map(Path, sys.argv[1:])
+changed = []
+try:
+    for new in sorted(stage.iterdir()):
+        target = live / new.name
+        old = backup / new.name
+        if target.exists() or target.is_symlink():
+            os.replace(target, old)
+        changed.append((target, old, new))
+        os.replace(new, target)
+except OSError:
+    for target, old, new in reversed(changed):
+        if target.exists() or target.is_symlink():
+            os.replace(target, new)
+        if old.exists() or old.is_symlink():
+            os.replace(old, target)
+    raise
+PY_SWAP
+  then
+    if [[ "$was_running" == 1 ]]; then systemctl start qqbot.service; fi
+    die "无法切换到新代码"
+  fi
+  # 校验后把前一版留在运行目录内，供维护者直接回滚。
+  if [[ -n "$(ls -A "$previous")" ]]; then
+    ok "上一个版本保留于 $previous"
+  else
+    rmdir "$previous"
+  fi
+  ok "代码与依赖已就位：$AGENT_DIR"
 fi
-log "安装依赖（js-yaml / qrcode / undici / ws，纯 JS 无需编译）"
-cd "$AGENT_DIR"
-if [ -f package-lock.json ]; then
-  npm ci --omit=dev --no-audit --no-fund --registry="$NPM_REGISTRY" 2>&1 | tail -5 \
-    || npm install --omit=dev --no-audit --no-fund --registry="$NPM_REGISTRY" 2>&1 | tail -5
-else
-  npm install --omit=dev --no-audit --no-fund --registry="$NPM_REGISTRY" 2>&1 | tail -5
-fi
-[ -d node_modules/ws ] || die "依赖安装失败（node_modules/ws 不存在）"
-ok "依赖就绪"
 
 # ---------------------------------------------------------------- 6. QAgent 配置
 log "6/8 QAgent 配置（API / 白名单 / 人设）"
@@ -262,8 +307,12 @@ cfg = {
   "server": {"port": 3210, "token": "", "autoStart": False, "closeToTray": True},
   "budget": {"dailyCostYuan": 0}
 }
-with open(cfg_path, "w", encoding="utf-8") as f:
+import os
+import tempfile
+directory = os.path.dirname(cfg_path)
+with tempfile.NamedTemporaryFile(dir=directory, mode="w", encoding="utf-8", delete=False) as f:
     json.dump(cfg, f, ensure_ascii=False, indent=2)
+os.replace(f.name, cfg_path)
 print("  ✓ 已写 config.json")
 PY
   ok "白名单：私聊 $QQ_NUMBER；群聊待控制台勾选"
@@ -301,7 +350,7 @@ sleep 3
 systemctl enable --now qqbot.service
 sleep 5
 systemctl is-active --quiet napcat.service && ok "napcat 运行中" || warn "napcat 没起来：journalctl -u napcat -n 50"
-systemctl is-active --quiet qqbot.service && ok "qqbot 运行中" || warn "qqbot 没起来：journalctl -u qqbot -n 50"
+systemctl is-active --quiet qqbot.service && ok "qqbot 运行中" || die "qqbot 没起来：journalctl -u qqbot -n 50"
 
 # ---------------------------------------------------------------- 8. 自检
 log "8/8 自检"
@@ -309,7 +358,8 @@ ss -lntp 2>/dev/null | grep -E ':(3000|3001|3210|6099)\b' | sed 's/^/  /' || war
 echo
 curl -fsS --max-time 8 http://127.0.0.1:3210/api/status >/dev/null 2>&1 \
   && ok "控制台 3210 有响应" || warn "控制台无响应，看 journalctl -u qqbot -n 60"
-curl -fsS --max-time 8 http://127.0.0.1:3000/get_login_info >/dev/null 2>&1 \
+curl -fsS --max-time 8 -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:3000/get_login_info \
+  | "$PY" -c 'import sys,json; r=json.load(sys.stdin); sys.exit(0 if r.get("retcode")==0 and isinstance(r.get("data"),dict) and r["data"].get("user_id") else 1)' 2>/dev/null \
   && ok "OneBot HTTP 3000 已登录" \
   || warn "OneBot 未就绪 / QQ 还未登录（下一步扫码，这是预期的）"
 if [ -s "$NAPCAT_DIR/cache/qrcode.png" ]; then

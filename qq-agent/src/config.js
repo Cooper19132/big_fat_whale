@@ -57,7 +57,7 @@ export const DEFAULT_CONFIG = {
   },
   // 人设与行为
   persona: {
-    botName: '小鲸鱼',
+    botName: '哈基鱼',
     selfNickname: '',                       // 在群里的展示名（留空用 QQ 昵称）
     roleText: PERSONAS.xiaojingyu.text,     // 默认人设：原版"小鲸鱼"角色卡（适配版）
     participation: 'medium',                // low | medium | high —— 参与度参考
@@ -178,10 +178,13 @@ export const DEFAULT_CONFIG = {
     consolidateEnabled: true,
     consolidateMinIntervalMs: 21600000  // 默认 6 小时
   },
+  // 账户切换桥接服务（可选）
+  accountsBridge: { enabled: false, baseUrl: '', tokenFile: '', tokenEnv: 'ACCOUNTS_BRIDGE_TOKEN' },
   // 桌面端/控制台
   server: {
     port: 3210,
-    token: '',                // 留空 = 只监听 127.0.0.1
+    token: '',                // 浏览器登录令牌，留空时只允许回环主机名
+    allowedHosts: [],         // 反向代理保留的外部 Host，须同时设置 token
     autoStart: false,         // 开机自启（仅 Electron 桌面端生效）
     closeToTray: true         // 点关闭 = 最小化到托盘
   },
@@ -196,6 +199,7 @@ function deepMerge(base, override) {
   if (typeof base !== 'object' || base === null || Array.isArray(base)) return structuredClone(override);
   const out = Array.isArray(base) ? [...base] : { ...base };
   for (const [key, value] of Object.entries(override)) {
+    if (key === '__proto__' || key === 'prototype' || key === 'constructor') continue;
     if (value && typeof value === 'object' && !Array.isArray(value) && base[key] && typeof base[key] === 'object' && !Array.isArray(base[key])) {
       out[key] = deepMerge(base[key], value);
     } else if (value !== undefined) {
@@ -225,13 +229,23 @@ export function getConfig() {
   return currentConfig;
 }
 
-/** 更新并持久化配置（浅合并到当前值；patch 里传对象字段则整体替换该字段）。 */
+function writeConfig(cfg) {
+  fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+  const tempDir = fs.mkdtempSync(path.join(DATA_DIR, '.config-'));
+  const tmp = path.join(tempDir, 'config.json');
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmp, CONFIG_FILE);
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+}
+
+/** 更新并持久化配置。 */
 export function updateConfig(patch) {
-  currentConfig = deepMerge(getConfig(), patch);
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  const tmp = `${CONFIG_FILE}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(currentConfig, null, 2), 'utf8');
-  fs.renameSync(tmp, CONFIG_FILE);
+  const next = deepMerge(getConfig(), patch);
+  writeConfig(next);
+  currentConfig = next;
   return currentConfig;
 }
 
@@ -245,10 +259,7 @@ export function scheduleConfigSave() {
   clearTimeout(saveTimers.get('cfg'));
   saveTimers.set('cfg', setTimeout(() => {
     try {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
-      const tmp = `${CONFIG_FILE}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(getConfig(), null, 2), 'utf8');
-      fs.renameSync(tmp, CONFIG_FILE);
+      writeConfig(getConfig());
     } catch (error) {
       console.error('[config] 保存失败:', error);
     }
@@ -342,6 +353,7 @@ export function resolvePersona(chatKey) {
   const fromRef = resolvePersonaRef(ref);
 
   const persona = fromRef || {
+    usesDefaultRole: true,
     botName: cfg.persona.botName,
     selfNickname: cfg.persona.selfNickname,
     roleText: cfg.persona.roleText,

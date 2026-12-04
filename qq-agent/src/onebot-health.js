@@ -22,6 +22,7 @@ export class OneBotHealth extends EventEmitter {
     this.log = log;
     this.intervalMs = intervalMs;
     this.timer = null;
+    this.startTimer = null;
     this.state = {
       online: null,          // true/false/null(=未知)
       checkedAt: null,
@@ -44,7 +45,7 @@ export class OneBotHealth extends EventEmitter {
       //    早期写成 `r?.data ?? r` 会多剥一层 → r.data 为 undefined → 永远判不出在线状态，
       //    表现为 account.online 恒为 null（"未探测"），掉线也不告警。
       if (r && typeof r.online === 'boolean') online = r.online;
-      else online = null;   // 拿不到 online 字段，视为未知
+      else error = 'OneBot 未返回账号在线状态';
     } catch (e) {
       error = String(e?.message ?? e);
     }
@@ -87,11 +88,15 @@ export class OneBotHealth extends EventEmitter {
     this.timer = setInterval(() => {
       this.probe().catch(() => { /* 已内部记录 */ });
     }, this.intervalMs);
-    setTimeout(() => { this.probe().catch(() => {}); }, 10000);
+    this.startTimer = setTimeout(() => {
+      this.startTimer = null;
+      this.probe().catch(() => {});
+    }, 10000);
   }
 
   stop() {
     if (this.timer) { clearInterval(this.timer); this.timer = null; }
+    if (this.startTimer) { clearTimeout(this.startTimer); this.startTimer = null; }
   }
 
   /** 供 /api/status 内联的快照 */

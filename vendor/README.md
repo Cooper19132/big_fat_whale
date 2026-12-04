@@ -38,30 +38,20 @@ OneBot         127.0.0.1:3000 HTTP / 3001 WS / 6099 WebUI   均 token 为空、�
 
 ## 恢复流程（服务器重建时）
 
+将离线备件及其 `.sha256` 文件放到 `vendor/`。依赖快照必须来自同一份
+`package-lock.json`。恢复 QQ 还需要记录该快照版本的 `manifest-*.txt`，以及
+`zstd` 命令或 Python 的 `zstandard` 库。
+
 ```bash
-# 1. QQ 整包还原（不用去官网找老版本了）
-sudo rm -rf /root/Napcat/opt/QQ.bak && sudo mv /root/Napcat/opt/QQ /root/Napcat/opt/QQ.bak
-sudo mkdir -p /root/Napcat/opt && sudo tar --use-compress-program="zstd -d" -xf qq-3.2.34-53644-YYYY-MM-DD.tar.zst -C /root/Napcat/opt
-sudo chmod 755 /root/Napcat/opt/QQ/qq
-# 校验必须是这一版
-sha256sum /root/Napcat/opt/QQ/qq   # 期望 ae67432744180adc2b6567aa61b9575b14b28745f57b377a2853a1b744299ec2
-
-# 2. 解 NapCat 运行时（覆盖到同一路径）
-sudo tar xzf napcat-runtime-YYYY-MM-DD.tar.gz -C /root/Napcat/opt/QQ/resources/app/app_launcher/
-
-# 3. 校验注入入口没被换过
-sudo sha256sum /root/Napcat/opt/QQ/resources/app/app_launcher/napcat/napcat.mjs
-
-# 4. 起服务
-sudo systemctl restart napcat && sleep 5 && ss -ltn | grep -E ':3000|:3001|:6099'
-
-# 5. qq-agent 依赖（离线）
-tar xzf qq-agent-node_modules-YYYY-MM-DD.tar.gz -C /opt/qq-agent/
-sudo systemctl restart qqbot
-
-# 6. 跑漂移检查，三项全绿才算恢复
-bash /home/admin/scripts/selfhost-check.sh
+bash tools/restore-offline.sh
+sudo systemctl stop napcat.service
+sudo bash tools/restore-offline.sh --with-qq
+sudo systemctl restart napcat qqbot
 ```
+
+恢复脚本会先校验快照，再在暂存目录解包。QQ 和 NapCat 文件全部通过清单校验后
+才切换目录，上一份 QQ 保留在同目录的 `.qq-previous.*`。可用 `RESTORE_MANIFEST`
+指定历史版本清单。缺少离线依赖快照时，可显式加 `--online` 从 npm 安装。
 
 ## 定期任务（服务器 cron）
 

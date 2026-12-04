@@ -4,7 +4,10 @@
 // 运行：node tools/mock-onebot.mjs   （打印 ready 后可用）
 import http from 'node:http';
 import fs from 'node:fs';
-import { WebSocketServer } from 'ws';
+import { createRequire } from 'node:module';
+
+const require = createRequire(new URL('../qq-agent/package.json', import.meta.url));
+const { WebSocketServer } = require('ws');
 
 const HTTP_PORT = Number(process.env.MOCK_HTTP_PORT || 3010);
 const WS_PORT = Number(process.env.MOCK_WS_PORT || 3011);
@@ -75,7 +78,9 @@ wss.on('connection', (ws) => {
   });
 });
 
-server.on('listening', () => {
-  console.log(`ready http=${HTTP_PORT} ws=${WS_PORT} log=${LOG}`);
-});
+await Promise.all([
+  new Promise((resolve, reject) => server.on('listening', resolve).on('error', reject)),
+  new Promise((resolve, reject) => wss.on('listening', resolve).on('error', reject))
+]);
+console.log(`ready http=${server.address().port} ws=${wss.address().port}`);
 process.on('SIGTERM', () => { try { server.close(); wss.close(); } catch { /* ignore */ } process.exit(0); });

@@ -12,6 +12,9 @@ import dns from 'node:dns';
 import net from 'node:net';
 import http from 'node:http';
 import https from 'node:https';
+import { createWriteStream } from 'node:fs';
+import { Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { StringDecoder } from 'node:string_decoder';
 import { getConfig } from './config.js';
 
@@ -171,7 +174,10 @@ function readBounded(res, maxBytes, asText) {
       total += chunk.length;
       if (asText) text += decoder.write(chunk);
       else chunks.push(chunk);
-      if (total >= maxBytes || (asText && text.length >= maxBytes)) {
+      if (!asText && total > maxBytes) {
+        finish(reject, new Error(`响应超过 ${maxBytes} 字节上限`));
+        res.destroy();
+      } else if (asText && (total >= maxBytes || text.length >= maxBytes)) {
         try { res.destroy(); } catch { /* ignore */ }
         finish(resolve, asText ? sliceByCodePoints(text, maxBytes) : Buffer.concat(chunks).subarray(0, maxBytes));
       }
@@ -191,7 +197,8 @@ function readBounded(res, maxBytes, asText) {
 }
 
 // 使用已校验的 IP 发起请求（保留 Host/SNI），从根上消除 DNS rebinding。
-function requestOnce(url, ip, { asBinary = false, maxBytes = 50000 } = {}) {  return new Promise((resolve, reject) => {
+function requestOnce(url, ip, { asBinary = false, maxBytes = 50000, signal, consume } = {}) {
+  return new Promise((resolve, reject) => {
     const mod = url.protocol === 'https:' ? https : http;
     const port = url.port || (url.protocol === 'https:' ? 443 : 80);
     const req = mod.request({
@@ -207,15 +214,22 @@ function requestOnce(url, ip, { asBinary = false, maxBytes = 50000 } = {}) {  re
       },
       servername: url.protocol === 'https:' ? url.hostname : undefined,
       rejectUnauthorized: url.protocol === 'https:',
+      signal,
       timeout: 20000
     }, (res) => {
       const statusCode = res.statusCode || 0;
       if ([301, 302, 303, 307, 308].includes(statusCode)) {
-        res.resume();
+        res.destroy();
         resolve({ statusCode, redirect: String(res.headers.location || '') });
         return;
       }
-      readBounded(res, maxBytes, !asBinary)
+      if (asBinary && statusCode !== 200) {
+        res.destroy();
+        reject(new Error(`HTTP ${statusCode}`));
+        return;
+      }
+      const body = consume ? consume(res) : readBounded(res, maxBytes, !asBinary);
+      body
         .then((body) => resolve({ statusCode, body, contentType: String(res.headers['content-type'] || '') }))
         .catch(reject);
     });
@@ -246,20 +260,50 @@ export async function safeFetch(urlString) {
 
 /** 下载二进制（图片，≤maxBytes 字节），返回 { buffer, contentType }。 */
 export async function safeFetchBinary(urlString, maxBytes = 12 * 1024 * 1024) {
+  const options = typeof maxBytes === 'number' ? { maxBytes } : maxBytes;
   const allowPrivate = getConfig().security?.allowPrivateImageHosts === true;
-  let { url, ip } = await validateFetchUrl(urlString, { allowPrivate });
+  const result = await fetchBinary(urlString, { ...options, allowPrivate });
+  return { buffer: result.body, contentType: result.contentType };
+}
+
+async function fetchBinary(urlString, { maxBytes = 12 * 1024 * 1024, allowPrivate = false, signal, consume } = {}) {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) throw new Error('无效的下载大小上限');
+  let target = urlString;
   for (let i = 0; i <= MAX_REDIRECTS; i++) {
-    const result = await requestOnce(url, ip, { asBinary: true, maxBytes });
+    signal?.throwIfAborted();
+    const { url, ip } = await validateFetchUrl(target, { allowPrivate });
+    signal?.throwIfAborted();
+    const result = await requestOnce(url, ip, { asBinary: true, maxBytes, signal, consume });
     if ([301, 302, 303, 307, 308].includes(result.statusCode)) {
       if (!result.redirect) throw new Error(`重定向缺少 Location: ${result.statusCode}`);
-      const next = new URL(result.redirect, url).toString();
-      ({ url, ip } = await validateFetchUrl(next, { allowPrivate }));
+      target = new URL(result.redirect, url).toString();
       continue;
     }
-    if (result.statusCode !== 200) throw new Error(`HTTP ${result.statusCode}`);
-    return { buffer: result.body, contentType: result.contentType };
+    return result;
   }
   throw new Error('重定向次数过多，已停止');
+}
+
+/** 流式写入调用方提供的独占临时路径。调用方负责在失败时清理文件。 */
+export async function safeFetchToFile(url, destination, { maxBytes = 12 * 1024 * 1024, signal } = {}) {
+  async function consume(response) {
+    if (Number(response.headers['content-length']) > maxBytes) {
+      response.destroy();
+      throw new Error(`响应超过 ${maxBytes} 字节上限`);
+    }
+    let bytes = 0;
+    const limit = new Transform({
+      transform(chunk, encoding, callback) {
+        bytes += chunk.length;
+        if (bytes > maxBytes) callback(new Error(`响应超过 ${maxBytes} 字节上限`));
+        else callback(null, chunk);
+      }
+    });
+    await pipeline(response, limit, createWriteStream(destination, { flags: 'wx', mode: 0o600 }), { signal });
+    return bytes;
+  }
+  const result = await fetchBinary(url, { maxBytes, signal, consume });
+  return { bytes: result.body, contentType: result.contentType };
 }
 
 /**

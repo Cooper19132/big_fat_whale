@@ -2,7 +2,7 @@
 //
 // 流程（对应需求）：
 //   机器人空闲 → 用户发言 → 防抖聚批(wakeDelayMs) → 新开会话（一次独立的 agent 处理）
-//   → 开始时把所有消息标记为已读（触发批作为【本次唤醒】）→ agent 用工具发言/决定不发言
+//   → 认领触发批作为【本次唤醒】→ agent 用工具发言或保持安静 → 结算触发批
 //   → 会话弃置（不留 LLM 历史）→ 发现 JSON 里有未读 → drainDelayMs 后再新开会话 → …
 //   → 直到没有未读 → 回到空闲。
 //
@@ -41,6 +41,10 @@ export function alreadySent(session, text) {
   return false;
 }
 
+function configuredOwnerId(config = getConfig()) {
+  return String(config.masterQQ || '').trim() || String(config.persona?.masterQQ || '').trim();
+}
+
 export class Orchestrator {
   constructor({ store, memory, stickers, sender, sessions, onebot, emit = null }) {
     this.store = store;
@@ -59,47 +63,14 @@ export class Orchestrator {
     this.consolidating = new Set();    // 正在整理记忆的 chatKey
     this.runningChats = new Set();     // 正在运行的 chatKey
     this.activeRuns = new Map();       // chatKey -> sessionId
+    this.runControllers = new Map();
+    this.followUpChats = new Set();
     this.runSeq = new Map();           // chatKey -> 第几次处理（跨重启清零即可）
     this.runStartedAt = new Map();     // chatKey -> 本次运行开始时间戳（卡死看门狗用）
     this.paused = false;
     this.pauseReason = null;
     this.proactiveTimer = null;
     this.aborted = false;
-
-    // 运行卡死看门狗：2026-10-26 发生过一次（16:52 之后整整 23 小时零回复），
-    // 某个 await 永久挂住 → runningChats 里永远留着该 chatKey → onIncoming 静默 return，
-    // 日志里只剩「自主接话放行」，没有任何报错，极难发现。
-    // 这里超过 runStallMinutes（默认 15 分钟）就把锁强行放开并记 error。
-    this.stallWatchdog = setInterval(() => {
-      try {
-        const limitMin = Math.max(3, Number(getConfig().runStallMinutes) || 15);
-        const now = Date.now();
-        for (const chatKey of [...this.runningChats]) {
-          const started = this.runStartedAt.get(chatKey) || 0;
-          if (!started) { this.runStartedAt.set(chatKey, now); continue; }
-          const mins = (now - started) / 60000;
-          if (mins < limitMin) continue;
-          const sid = this.activeRuns.get(chatKey);
-          console.error(`[orchestrator] ⚠ 运行卡死 ${mins.toFixed(1)} 分钟（${chatKey}${sid ? ' ' + sid : ''}），强制解锁`);
-          if (sid) {
-            try { this.sessions.finish(sid, 'error', { error: `运行超时 ${mins.toFixed(0)} 分钟，已强制解锁` }); } catch {}
-            this.emit('session-end', { sessionId: sid, chatKey, status: 'error', error: 'stalled' });
-          }
-          this.runningChats.delete(chatKey);
-          this.activeRuns.delete(chatKey);
-          this.runStartedAt.delete(chatKey);
-          this.emit('chat-update', chatKey);
-          // 解锁后再补一次唤醒，把卡住期间的消息处理掉
-          if (!this.paused && !this.aborted) {
-            const unread = this.store.unreadCount(chatKey);
-            if (unread > 0) this.scheduleWake(chatKey, 0);
-          }
-        }
-      } catch (e) {
-        console.error('[orchestrator] 看门狗出错:', e?.message || e);
-      }
-    }, 60 * 1000);
-    if (this.stallWatchdog.unref) this.stallWatchdog.unref();
   }
 
   /**
@@ -124,6 +95,17 @@ export class Orchestrator {
     }
   }
 
+  recoverInterrupted() {
+    const cfg = getConfig();
+    const allow = (cfg.allow?.private ?? []).map(String);
+    const deny = (cfg.deny?.private ?? []).map(String);
+    for (const chatKey of this.store.recoveredChats()) {
+      const { kind, id } = parseChatKey(chatKey);
+      if (kind !== 'private' || deny.includes(id)) continue;
+      if (allow.length ? allow.includes(id) : cfg.allowAllWhenEmpty === true) this.scheduleWake(chatKey, 0);
+    }
+  }
+
   // ── 入站接口 ───────────────────────────────────────────────────────────
 
   /** 收到新消息（已通过白名单校验并写入 store）。 */
@@ -141,6 +123,7 @@ export class Orchestrator {
       console.error('[identity] 切换检测出错:', e?.message || e);
     }
     if (this.runningChats.has(chatKey)) {
+      this.followUpChats.add(chatKey);
       // 运行结束后 drain 会接管；但卡死时必须能看出来（2026-10-26 那次静默 23 小时）
       const started = this.runStartedAt.get(chatKey) || 0;
       const mins = started ? ((Date.now() - started) / 60000).toFixed(1) : '?';
@@ -154,7 +137,7 @@ export class Orchestrator {
   async #handleIdentityIntent(chatKey, intent) {
     const { base: baseKey, kind, id } = parseChatKey(chatKey);
     this.emit('log', { text: '[identity] ' + baseKey + ' ' + intent.action + ' → ' + intent.mode });
-    this.store.appendSelf(baseKey, { text: intent.reply, ts: Date.now() });
+    this.store.markAllRead(baseKey, [intent.messageId]);
     this.emit('chat-update', baseKey);
     if (kind && id && this.sender) {
       try {
@@ -163,8 +146,7 @@ export class Orchestrator {
         console.error('[identity] 发送确认语失败:', e?.message || e);
       }
     }
-    // 把已读推进（这条消息由切换到流程消化，不再留给模型）
-    this.store.drainUnread(baseKey);
+    if (this.store.unreadCount(baseKey) > 0) this.scheduleWake(baseKey);
   }
 
   /**
@@ -179,7 +161,7 @@ export class Orchestrator {
     const cfg = getConfig();
     const rules = cfg.identityModes || {};
     const { base: baseKey } = parseChatKey(chatKey);
-    const pending = this.store.recent(baseKey, { limit: 8 }).filter((m) => !m.self && !m.read);
+    const pending = this.store.recent(baseKey, { limit: 8 }).filter((m) => !m.self && !m.read && !m.retryExhausted);
     if (!pending.length) return null;
     const last = pending[pending.length - 1];
     const raw = String(last.text || '').trim();
@@ -200,17 +182,17 @@ export class Orchestrator {
       // 取消
       if (CANCEL.some((w) => norm.includes(w))) {
         this.identityPending.delete(baseKey);
-        return { action: 'cancelled', mode: curMode, label: pendingReq.label, reply: '好的，那就先不切换啦，本鲸继续当前的相处模式～' };
+        return { action: 'cancelled', mode: curMode, label: pendingReq.label, messageId: last.id, reply: '好的，那就先不切换啦，本鲸继续当前的相处模式～' };
       }
       // 确认（词短且命中，避免长句误判）
       if (norm.length <= 8 && CONFIRM.some((w) => norm === w || norm.startsWith(w))) {
         this.identityPending.delete(baseKey);
         if (pendingReq.to === DEFAULT_MODE) {
           setIdentityMode(baseKey, DEFAULT_MODE);
-          return { action: 'switched', mode: DEFAULT_MODE, label: pendingReq.label, reply: '好，那本鲸先下课啦，日常模式回来咯(๑•̀ㅂ•́)و✧' };
+          return { action: 'switched', mode: DEFAULT_MODE, label: pendingReq.label, messageId: last.id, reply: '好，那本鲸先下课啦，日常模式回来咯(๑•̀ㅂ•́)و✧' };
         }
         setIdentityMode(baseKey, pendingReq.to);
-        return { action: 'switched', mode: pendingReq.to, label: pendingReq.label, reply: '好，本鲸这就上课！' };
+        return { action: 'switched', mode: pendingReq.to, label: pendingReq.label, messageId: last.id, reply: '好，本鲸这就上课！' };
       }
       // 待确认期间又说了别的 → 清掉待确认，按新消息继续走下面的检测
       this.identityPending.delete(baseKey);
@@ -232,7 +214,7 @@ export class Orchestrator {
       });
       if (enterHit && curMode !== mode) {
         this.identityPending.set(baseKey, { to: mode, label, at: Date.now() });
-        return { action: 'ask-enter', mode, label, reply: '要进入【' + label + '】吗？回一句"好"本鲸就开始～' };
+        return { action: 'ask-enter', mode, label, messageId: last.id, reply: '要进入【' + label + '】吗？回一句"好"本鲸就开始～' };
       }
       // 退出口令：仅当当前处于该模式时才问
       const exitHit = (def.exit || []).map(String).filter(Boolean).find((t) => {
@@ -241,7 +223,7 @@ export class Orchestrator {
       });
       if (exitHit && curMode === mode) {
         this.identityPending.set(baseKey, { to: DEFAULT_MODE, label, at: Date.now() });
-        return { action: 'ask-exit', mode: DEFAULT_MODE, label, reply: '要结束【' + label + '】了吗？回一句"好"本鲸就下课～' };
+        return { action: 'ask-exit', mode: DEFAULT_MODE, label, messageId: last.id, reply: '要结束【' + label + '】了吗？回一句"好"本鲸就下课～' };
       }
     }
     return null;
@@ -269,122 +251,115 @@ export class Orchestrator {
   // ── 核心循环 ───────────────────────────────────────────────────────────
 
   async wake(chatKey, { proactive = false, taskContext = null, pushTask = null } = {}) {
-    if (this.aborted) return;
-    if (this.paused && !proactive) return;
-    // 身份模式：物理键（消息来源）→ 有效键（含身份后缀），实现历史/记忆按身份隔离
-    const physKey = String(chatKey);
+    if (this.aborted) return { status: 'aborted', sent: 0 };
+    if (this.paused) return { status: 'paused', sent: 0 };
+
+    const physKey = parseChatKey(chatKey).base;
     const runKey = resolveChatKey(physKey);
-    if (this.runningChats.has(runKey)) return;
-
-    // 模型未设置：不产生报错会话，消息保留为未读；设置模型后（下一条消息或手动唤醒）自动补处理
-    if (!String(getConfig().api.model || '').trim()) return;
-
-    // 预算保险丝：今日成本达到上限 → 自动暂停，不再发起任何 LLM 调用
+    if (this.runningChats.has(physKey)) return { status: 'busy', sent: 0 };
+    const cfg = getConfig();
+    if (!String(cfg.api.model || '').trim()) return { status: 'unconfigured', sent: 0 };
     if (this.overBudget()) {
-      if (!this.paused) {
-        this.setPaused(true, 'budget');
-      }
-      return;
+      this.setPaused(true, 'budget');
+      return { status: 'paused', sent: 0 };
     }
 
-    // 全局并发限制：满了就稍后重试
-    if (this.runningChats.size >= Math.max(1, Number(getConfig().maxConcurrentRuns) || 2)) {
-      setTimeout(() => {
-        if (!this.runningChats.has(chatKey) && !this.paused && !this.aborted) {
-          this.scheduleWake(chatKey, 0);
-        }
-      }, 3000);
-      return;
+    if (this.runningChats.size >= Math.max(1, Number(cfg.maxConcurrentRuns) || 2)) {
+      if (!proactive) this.scheduleWake(physKey, 3000);
+      return { status: 'busy', sent: 0 };
     }
 
-    // 触发批：当前所有未读（含之前积压的）
-    // 触发批必须从「物理键」取——消息总是写入物理键（app.js 落库），
-    // 有效键只用于历史/记忆隔离，不存放未读。
-    let triggerEntries = proactive ? [] : this.store.drainUnread(physKey);
-    if (proactive) {
-      // 主动机会：不打扰、无触发批，只带状态
-      this.store.drainUnread(physKey); // 把可能的零星未读一并处理掉
-    }
-    if (!proactive && triggerEntries.length === 0) return; // 没有未读就不空跑
+    const triggerEntries = proactive ? [] : this.store.drainUnread(physKey);
+    if (!proactive && triggerEntries.length === 0) return { status: 'empty', sent: 0 };
 
-    this.runningChats.add(runKey);
-    this.runStartedAt.set(runKey, Date.now());
+    const controller = new AbortController();
+    const { signal } = controller;
+    this.runningChats.add(physKey);
+    this.runStartedAt.set(physKey, Date.now());
+    this.runControllers.set(physKey, controller);
     const seq = (this.runSeq.get(runKey) || 0) + 1;
     this.runSeq.set(runKey, seq);
     const { kind, id: chatId } = parseChatKey(runKey);
-
-    // 触发摘要
     const first = triggerEntries[0];
-    const triggerSummary = proactive
-      ? '主动机会（冷场开话题）'
-      : (first ? `${first.senderName || first.senderId}：${String(first.text || '').slice(0, 40)}` : '');
+    const triggerSummary = first
+      ? String(first.senderName || first.senderId) + '：' + String(first.text || '').slice(0, 40)
+      : '主动唤醒';
 
-    const session = this.sessions.create({ chatKey: runKey, trigger: triggerEntries, triggerSummary });
-    this.activeRuns.set(runKey, session.id);
-    this.emit('session-start', { sessionId: session.id, chatKey: runKey, triggerSummary });
-    this.emit('chat-update', runKey);
+    let status = 'error';
+    let session;
+    let failure;
+    let effectAttempted = false;
+    const markEffect = () => {
+      signal.throwIfAborted();
+      if (effectAttempted) return;
+      if (triggerEntries.length) this.store.markBatchEffect(physKey, triggerEntries);
+      effectAttempted = true;
+    };
+    const maxMinutes = Math.min(
+      Math.max(2, Number(cfg.runHardTimeoutMinutes) || 12),
+      Math.max(3, Number(cfg.runStallMinutes) || 15)
+    );
+    const timer = setTimeout(() => controller.abort(new Error('本轮运行超过 ' + maxMinutes + ' 分钟')), maxMinutes * 60000);
 
     try {
-      // 硬超时：单轮最多 runHardTimeoutMinutes（默认 12 分钟）。
-      // 卡死时即使内部某个 await 不返回，这里也会抛错 → finally 释放锁，
-      // 不会再把整个会话锁死（2026-10-26 事故）。
-      const hardMin = Math.max(2, Number(getConfig().runHardTimeoutMinutes) || 12);
-      let hardTimer = null;
-      const guard = new Promise((_, reject) => {
-        hardTimer = setTimeout(
-          () => reject(new Error(`本轮运行超过 ${hardMin} 分钟，已中止`)),
-          hardMin * 60 * 1000
-        );
+      session = this.sessions.create({ chatKey: runKey, trigger: triggerEntries, triggerSummary });
+      this.activeRuns.set(runKey, session.id);
+      this.emit('session-start', { sessionId: session.id, chatKey: runKey, triggerSummary });
+      this.emit('chat-update', physKey);
+      signal.throwIfAborted();
+      const cancelled = new Promise((_, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
       });
-      try {
-        await Promise.race([
-          this.#runAgent(session, { kind, chatId, chatKey: runKey, triggerEntries, proactive, seq, taskContext, pushTask }),
-          guard
-        ]);
-      } finally {
-        if (hardTimer) clearTimeout(hardTimer);
-      }
+      status = await Promise.race([
+        this.#runAgent(session, { kind, chatId, chatKey: runKey, triggerEntries, proactive, seq, taskContext, pushTask, signal, markEffect }),
+        cancelled
+      ]);
     } catch (error) {
-      session.error = String(error?.message ?? error);
-      this.sessions.finish(session.id, 'error');
-      this.emit('session-end', { sessionId: session.id, chatKey: runKey, status: 'error', error: session.error });
-      console.error(`[orchestrator] 运行 ${session.id} 出错:`, error);
-      // 鉴权失败时她自己发不出话，必须主动把故障捅给主人（否则只写进日志，没人知道）
-      if (/HTTP 401|invalid.*api key|Authentication Fails/i.test(session.error)) {
-        this.#alertAuthFailure(session.error);
+      status = this.aborted ? 'aborted' : 'error';
+      failure = String(error?.message ?? error) || '未知错误';
+      if (session) session.error = failure;
+      if (!this.aborted) {
+        console.error('[orchestrator] 运行出错:', error);
+        if (/HTTP 401|invalid.*api key|Authentication Fails/i.test(failure)) this.#alertAuthFailure();
       }
     } finally {
+      clearTimeout(timer);
       this.activeRuns.delete(runKey);
-      this.runningChats.delete(runKey);
-      this.runStartedAt.delete(runKey);
-      this.emit('chat-update', runKey);
+      this.runningChats.delete(physKey);
+      this.runStartedAt.delete(physKey);
+      this.runControllers.delete(physKey);
     }
 
-    // drain：运行期间来的新消息 → 再次新开会话处理（这是"确保看到所有发言"的关键）
+    const settlement = triggerEntries.length
+      ? this.store.settleBatch(physKey, triggerEntries, { error: failure })
+      : null;
+    if (session) {
+      this.sessions.finish(session.id, status);
+      this.emit('session-end', {
+        sessionId: session.id, chatKey: runKey, status, error: failure,
+        sent: session.sent.length, finishReason: session.finishReason, usage: session.usage,
+        cost: estimateCost(session.usage)
+      });
+    }
+    this.emit('chat-update', physKey);
+
+    const followUp = this.followUpChats.delete(physKey);
     if (!this.aborted && !this.paused) {
-      // 本次运行刚花了钱：结束后再查一次预算，超限就地熔断
-      if (this.overBudget()) {
-        this.setPaused(true, 'budget');
-        return;
-      }
-      const unread = this.store.unreadCount(physKey);
-      if (unread > 0) {
-        const drainDelay = Math.max(200, Number(getConfig().drainDelayMs) || 1200);
-        setTimeout(() => {
-          if (!this.runningChats.has(runKey) && !this.paused && !this.aborted) {
-            this.wake(runKey).catch((error) => console.error(`[orchestrator] drain ${runKey} 出错:`, error));
-          }
-        }, drainDelay);
+      if (this.overBudget()) this.setPaused(true, 'budget');
+      else if ((!proactive || followUp) && this.store.unreadCount(physKey) > 0) {
+        const delay = Math.max(200, Number(getConfig().drainDelayMs) || 1200);
+        const retryDelay = settlement?.retry ? 5000 * 2 ** (settlement.attempts - 1) : 0;
+        this.scheduleWake(physKey, Math.max(delay, retryDelay));
       }
     }
-
-    // 记忆自动整理（后台静默，绝不阻塞/影响聊天主流程）
-    this.#maybeConsolidateMemory(chatKey);
+    if (!failure) this.#maybeConsolidateMemory(runKey);
+    return { status, sent: session?.sent.length ?? 0, effectAttempted, error: failure };
   }
 
-  async #runAgent(session, { kind, chatId, chatKey, triggerEntries, proactive, seq, taskContext = null, pushTask = null }) {
+  async #runAgent(session, { kind, chatId, chatKey, triggerEntries, proactive, seq, taskContext = null, pushTask = null, signal, markEffect }) {
     const cfg = getConfig();
     const chatName = kind === 'group' ? await this.#chatName(chatId) : '';
+    signal.throwIfAborted();
     const ident0 = resolvePersona(chatKey);
     const p0 = ident0.persona;
     const selfNickname = kind === 'group' ? (p0.selfNickname || this.onebot.selfNickname || p0.botName) : p0.botName;
@@ -432,6 +407,7 @@ export class Orchestrator {
       memory: this.memory,
       stickerEntries,
       selfNickname: persona.selfNickname || selfNickname,
+      selfId: this.onebot.selfId,
       persona,
       mode: ident.mode,
       taskContext,
@@ -463,10 +439,8 @@ export class Orchestrator {
     // 视觉判定 = 全局开关 && 选中模型未被探测为"明确不支持图片"（未探测/unknown 时保持开关行为）
     const visionEnabled = cfg.api.vision !== false
       && modelVisionVerdict(cfg.api.provider, cfg.api.model) !== 'no-vision';
-    // 主人判断：私聊（master QQ）或触发消息来自主人（在工具过滤前计算）
-    const MASTER_QQ = String(getConfig().persona?.masterQQ || '123456789');
-    const triggerSender = (triggerEntries[0] && (triggerEntries[0].senderId || '')) || '';
-    const isMaster = kind === 'private' ? String(chatId) === MASTER_QQ : String(triggerSender) === MASTER_QQ;
+    const ownerId = configuredOwnerId(cfg);
+    const isMaster = kind === 'private' && ownerId !== '' && String(chatId) === ownerId;
     const searchEnabled = cfg.webSearch?.enabled !== false;
     const toolDefs = this.toolDefs.filter((d) => {
       if (!visionEnabled && (d.name === 'get_message_images' || d.name === 'get_sticker_image' || d.name === 'get_message_video')) return false;
@@ -493,7 +467,9 @@ export class Orchestrator {
       sender: this.sender,
       session,
       emit: (type, payload) => this.emit(type, payload),
-      isMaster
+      isMaster,
+      signal,
+      markEffect
     };
 
     // 有人来找你说话：先结算沉默时长，再按触发内容推动情绪（暗涌）
@@ -512,7 +488,7 @@ export class Orchestrator {
     const maxRounds = Math.max(1, Number(cfg.api.maxRounds) || 12);
     let finish = false;
     for (let round = 0; round < maxRounds && !finish; round++) {
-      if (this.aborted) { this.sessions.finish(session.id, 'aborted'); return; }
+      signal.throwIfAborted();
       // 上下文压力检查：接近窗口上限时，先让她把背景写成交接摘要，再继续（否则后面会被截断丢细节）
       const hcfg = cfg.handover || {};
       const winTokens = Math.max(8000, Number(hcfg.windowTokens) || 128000);
@@ -535,7 +511,8 @@ export class Orchestrator {
         console.error('[orchestrator] 上下文压力 ' + usedTokens + '/' + winTokens + '，已提示写交接摘要（' + session.id + '）');
       }
 
-      const response = await chatCompletion({ messages, tools: openAiTools });
+      const response = await chatCompletion({ messages, tools: openAiTools, signal });
+      signal.throwIfAborted();
       session.model = response.model || session.model;
       if (response.droppedImages) this.emit('log', { level: 'warn', text: '[图片降级] 模型不认这一轮的图片，已剥掉重试' });
       addUsage(session.usage, response.usage);
@@ -608,7 +585,8 @@ export class Orchestrator {
           if (cleaned && cleaned.length >= 1 && !/^<\/?/.test(cleaned)
               && !alreadySent(ctx.session, cleaned)) {
             try {
-              const r = await ctx.sender.sendTextBatch(ctx.chatKey, cleaned, {});
+              const r = await ctx.sender.sendTextBatch(ctx.chatKey, cleaned, { signal, onAttempt: markEffect });
+              signal.throwIfAborted();
               ctx.session.sent.push(...r.sent.map((x) => ({ type: 'text', text: x.text })));
               ctx.emit('session-update', ctx.session.id);
               this.emit('log', { text: '[兜底发送] 模型直接输出已发出: ' + cleaned.slice(0, 60) });
@@ -651,7 +629,8 @@ export class Orchestrator {
           if (cleanedRound && cleanedRound.length >= 1 && !/^<\/?/.test(cleanedRound)
               && !alreadySent(ctx.session, cleanedRound)) {
             try {
-              const rRound = await ctx.sender.sendTextBatch(ctx.chatKey, cleanedRound, {});
+              const rRound = await ctx.sender.sendTextBatch(ctx.chatKey, cleanedRound, { signal, onAttempt: markEffect });
+              signal.throwIfAborted();
               ctx.session.sent.push(...rRound.sent.map((x) => ({ type: 'text', text: x.text })));
               this.emit('log', { text: '[工具前兜底] content 已发出: ' + cleanedRound.slice(0, 50) });
             } catch (e) {
@@ -666,7 +645,9 @@ export class Orchestrator {
       for (const call of toolCalls) {
         const name = call?.function?.name ?? '';
         const argsRaw = call?.function?.arguments ?? '{}';
+        signal.throwIfAborted();
         const result = await executeTool(toolDefs, ctx, name, argsRaw);
+        signal.throwIfAborted();
         // 工具结果：文本走 tool 消息；图片（parts 数组）不能塞进 tool 消息——
         // 很多 OpenAI 兼容端点不接受。做法：tool 消息只带文本，图片随后以 user 消息补发
         // （[{type:'text'},{type:'image_url'}]），这是兼容面最广的视觉输入方式。
@@ -715,7 +696,8 @@ export class Orchestrator {
             if (cleanedFin && cleanedFin.length >= 1 && !/^<\/?/.test(cleanedFin)
                 && !alreadySent(ctx.session, cleanedFin)) {
               try {
-                const rFin = await ctx.sender.sendTextBatch(ctx.chatKey, cleanedFin, {});
+                const rFin = await ctx.sender.sendTextBatch(ctx.chatKey, cleanedFin, { signal, onAttempt: markEffect });
+                signal.throwIfAborted();
                 ctx.session.sent.push(...rFin.sent.map((x) => ({ type: 'text', text: x.text })));
                 this.emit('log', { text: '[finish兜底] content 已发出: ' + cleanedFin.slice(0, 60) });
               } catch (e) {
@@ -732,37 +714,38 @@ export class Orchestrator {
     }
 
     // 收尾：发过话 = done；没发 = noreply（这是正常选项）
+    signal.throwIfAborted();
     let status = session.error ? 'error' : (session.sent.length > 0 ? 'done' : 'noreply');
     // ── 私聊必回铁律（兜底重试）────────────────────────────
     // 私聊且模型本轮思考了却什么都没发（没调 send_message、content 也空）：
     // 再给一次机会强制让它回复，避免"私聊了却不回复"。最多重试 2 次。
-    if (!session.error && status === 'noreply' && String(ctx.chatKey || '').startsWith('private:')) {
-      const MASTER_QQ = String(getConfig().persona?.masterQQ || '123456789');
-      if (String(ctx.chatId || '') === MASTER_QQ) {
-        let retried = 0;
-        while (retried < 2 && session.sent.length === 0 && !this.aborted && !this.paused) {
-          retried++;
-          try {
-            const retryMsg = [
-              { role: 'system', content: buildSystemPrompt({ persona: ctx.persona }) },
-              { role: 'user', content: '【系统提醒】你刚才收到主人的私聊消息，但没有给出任何回复就结束了。私聊规则：主人私聊你时必须回复，不能不吭声。请立即补上回复：如果刚才在查资料/思考，现在把结论发给主人（用 send_message）；如果没什么可说的，也至少要回一句简短的回应（比如"收到~刚在查，马上给你说"）。' }
-            ];
-            const { chatCompletion } = await import('./llm.js');
-            const resp = await chatCompletion({ messages: retryMsg, temperature: 0.6 });
-            const retryText = String(resp?.message?.content || '').trim();
-            if (retryText) {
-              const cleaned = retryText.replace(/<\/?[a-zA-Z][^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
-              if (cleaned && cleaned.length >= 1 && cleaned.length <= 2000) {
-                const r2 = await ctx.sender.sendTextBatch(ctx.chatKey, cleaned, {});
-                ctx.session.sent.push(...r2.sent.map((x) => ({ type: 'text', text: x.text })));
-                status = 'done';
-                this.emit('log', { text: '[必回重试] 已补发回复: ' + cleaned.slice(0, 60) });
-              }
+    if (!session.error && status === 'noreply' && isMaster && !proactive) {
+      let retried = 0;
+      while (retried < 2 && session.sent.length === 0 && !this.aborted && !this.paused) {
+        retried++;
+        try {
+          const retryMsg = [
+            ...messages.slice(0, 2),
+            { role: 'user', content: '【系统提醒】你刚才收到主人的私聊消息，但没有给出任何回复就结束了。私聊规则：主人私聊你时必须回复，不能不吭声。结合原消息，直接用文本补上简短回应。' }
+          ];
+          const resp = await chatCompletion({ messages: retryMsg, temperature: 0.6, signal });
+          signal.throwIfAborted();
+          addUsage(session.usage, resp.usage);
+          session.usage.calls += 1;
+          const retryText = String(resp?.message?.content || '').trim();
+          if (retryText) {
+            const cleaned = retryText.replace(/<\/?[a-zA-Z][^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+            if (cleaned && cleaned.length >= 1 && cleaned.length <= 2000) {
+              const r2 = await ctx.sender.sendTextBatch(ctx.chatKey, cleaned, { signal, onAttempt: markEffect });
+              signal.throwIfAborted();
+              ctx.session.sent.push(...r2.sent.map((x) => ({ type: 'text', text: x.text })));
+              status = 'done';
+              this.emit('log', { text: '[必回重试] 已补发回复: ' + cleaned.slice(0, 60) });
             }
-          } catch (e) {
-            console.error('[必回重试] 出错:', e?.message || e);
-            break;
           }
+        } catch (e) {
+          console.error('[必回重试] 出错:', e?.message || e);
+          break;
         }
       }
     }
@@ -771,36 +754,22 @@ export class Orchestrator {
     // ── 定时任务空输出兜底（2026-11-14）────────────────────
     // 掉线或模型空响应时，定时任务会静默失败（日志里只剩「消息内容为空」），
     // 主人当晚什么都收不到。这里补一条极短兜底，并记 warn。
-    if (!session.error && status === 'noreply' && ctx.pushTask && String(ctx.chatKey || '').startsWith('private:')) {
+    if (!session.error && status === 'noreply' && ctx.pushTask?.kind === 'reminder') {
       try {
-        const promptTxt = String(ctx.pushTask.text || '');
-        let fallback = '';
-        if (/今天看过|看了什么|汇报/.test(promptTxt)) fallback = '今天没看。';
-        else if (ctx.pushTask.kind === 'self-watch') fallback = '';
-        else fallback = '这条我憋不出来，回头补。';
-        if (fallback) {
-          const rf = await ctx.sender.sendTextBatch(ctx.chatKey, fallback, {});
-          ctx.session.sent.push(...rf.sent.map((x) => ({ type: 'text', text: x.text })));
-          status = 'done';
-          this.emit('log', { level: 'warn', text: '[定时兜底] 模型没输出，已发兜底话: ' + fallback });
-        } else {
-          this.emit('log', { level: 'warn', text: '[定时兜底] self-watch 无输出，跳过（不打扰）' });
-        }
+        const promptTxt = String(ctx.pushTask.text || '').trim();
+        if (!promptTxt) return status;
+        const fallback = '提醒：' + promptTxt;
+        const result = await ctx.sender.sendTextBatch(ctx.chatKey, fallback, { signal, onAttempt: markEffect });
+        signal.throwIfAborted();
+        ctx.session.sent.push(...result.sent.map((entry) => ({ type: 'text', text: entry.text })));
+        if (result.sent.length) status = 'done';
       } catch (e) {
         this.emit('log', { level: 'warn', text: '[定时兜底] 发送失败: ' + (e?.message || e) });
       }
     }
 
-    this.sessions.finish(session.id, status);
-    this.emit('session-end', {
-      sessionId: session.id,
-      chatKey,
-      status,
-      sent: session.sent.length,
-      finishReason: session.finishReason,
-      usage: session.usage,
-      cost: estimateCost(session.usage)
-    });
+    signal.throwIfAborted();
+    return status;
   }
 
   async #chatName(groupId) {
@@ -913,7 +882,9 @@ export class Orchestrator {
         ].join('\n')
       }
     ];
+    const startedAt = Date.now();
     const res = await chatCompletion({ messages, temperature: 0.2 });
+    this.sessions.recordUsage(addUsage({ promptTokens: 0, completionTokens: 0, totalTokens: 0 }, res.usage), { startedAt });
     const text = String(res?.message?.content ?? '').replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '').trim();
     let parsed;
     try {
@@ -978,16 +949,15 @@ export class Orchestrator {
   #authAlertAt = 0;
 
   /** API key 失效 -> 直接私聊主人（每小时最多一次，走 onebot 不走模型） */
-  #alertAuthFailure(msg) {
+  #alertAuthFailure() {
     const now = Date.now();
     if (now - this.#authAlertAt < 3600 * 1000) return;
     this.#authAlertAt = now;
     try {
-      const masterId = String(getConfig().persona?.masterQQ || '').trim();
+      const masterId = configuredOwnerId();
       if (!masterId || !this.onebot) return;
       const NL = String.fromCharCode(10);
       const text = ['主人，我的模型 API key 好像失效了（HTTP 401），现在回不了话。',
-        '详情：' + String(msg).slice(0, 120),
         '去平台重新生成一个 key 换上就行。'].join(NL);
       this.onebot.sendText('private', masterId, text).catch((e) =>
         console.error('[orchestrator] 告警发送失败:', e?.message || e));
@@ -1005,119 +975,98 @@ export class Orchestrator {
 
   async abortAll() {
     this.aborted = true;
+    for (const controller of this.runControllers.values()) controller.abort(new Error('服务正在停止'));
     for (const timer of this.wakeTimers.values()) clearTimeout(timer);
     this.wakeTimers.clear();
     this.pendingWake.clear();
     this.stopProactiveLoop();
+    this.stopDshWatcher();
   }
 
-  /** DSH 任务完成 watcher：轮询 pendingDshTasks，完成后主动向主人汇报。 */
+  /** 串行检查已提交的 DSH 任务，确认 QQ 已发送后才更新待汇报状态。 */
   startDshWatcher() {
     if (this.dshWatcherTimer) return;
+    let checking = false;
+    const active = () => this.dshWatcherTimer && !this.aborted && !this.paused;
     const tick = async () => {
+      if (checking || !active()) return;
+      checking = true;
       try {
-        const { pendingDshTasks, pollDshTask, markTaskCompleted, cleanupExpiredProducts, unregisterDshTask, markDshReported, savePendingTasks } = await import('./dsh-task.js');
+        const {
+          pendingDshTasks, pollDshTask, markTaskCompleted, cleanupExpiredProducts,
+          unregisterDshTask, markDshReported, resolveDshOutputFile, isManagedDshOutputDirectory
+        } = await import('./dsh-task.js');
+        const ownerId = configuredOwnerId();
         for (const [sessionId, entry] of [...pendingDshTasks]) {
-          if (entry.reported) { pendingDshTasks.delete(sessionId); continue; }
-          // 放宽单次窗口：避免 DSH 刚建目录、会话还没 running 起来就被判"完成"
-          const res = await pollDshTask(sessionId, entry.workDir, { timeoutMs: 20000, intervalMs: 5000 });
-          const chatKey = String(entry.chatKey || '');
-          const canReport = chatKey.startsWith('group:') || chatKey.startsWith('private:');
+          if (!active()) break;
+          if (entry.reported) { unregisterDshTask(sessionId); continue; }
+          if (!ownerId || entry.chatKey !== 'private:' + ownerId) continue;
+          if (!isManagedDshOutputDirectory(entry.workDir)) continue;
 
-          // ── 未完成：只按 DSH 的**真实状态**处理，绝不靠"超时"猜失败 ──
-          if (!res.done) {
-            // res.state: running | idle | missing | unreachable | finished
-            // 只要 DSH 说还在跑，就安静等待（这是正常状态，不累计失败）
-            if (res.state === 'running') continue;
-
-            // 查询失败（DSH 忙/超时）：同样不做失败推断，下轮再看
-            if (res.state === 'unreachable') continue;
-
-            // 只有「会话不存在」或「长期未开跑」才是真异常，且给出充分的等待时间
-            const cur = pendingDshTasks.get(sessionId) || entry;
-            if (cur.failedReported) continue;                  // 已报过就永不再报
-            const ageMs = Date.now() - (cur.submittedAt || Date.now());
-            const longEnough = ageMs > 5 * 60 * 1000;          // 给足 5 分钟
-            if (!longEnough || !canReport) continue;
-
-            cur.failedReported = true;
-            cur.reported = true;
-            pendingDshTasks.set(sessionId, cur);
-            savePendingTasks();
-            try {
-              const why = res.state === 'missing'
-                ? 'DSH 侧找不到这个任务会话'
-                : '任务提交后一直没有开始执行';
-              await this.sender.sendTextBatch(chatKey, [
-                '⚠️ 刚才那个 DSH 任务好像没跑起来：' + why + '。',
-                '要不要本鲸重新提交一次？'
-              ], {});
-              this.emit('log', { text: '[DSH任务] 已汇报异常(仅此一次): ' + cur.workDir });
-            } catch (e) {
-              this.emit('log', { text: '[DSH任务] 异常汇报失败: ' + (e?.message || e) });
-            }
-            continue;
-          }
-
-          // ── 判定完成：先落盘标记（幂等且重启不丢），再唤起白鲸本人汇报 ──
-          markDshReported(sessionId);
-          if (!canReport) { unregisterDshTask(sessionId); continue; }
           try {
-            const files = res.files || [];
-            const real = files.filter((f) => (f.dir ? (f.entries || 0) > 0 : (f.size || 0) > 0));
-            const normFiles = real.map((f) => ({ name: f.name, size: f.size || 0, dir: !!f.dir }));
-            // 找 DSH 写好的"回给主人"稿件（约定文件名含「回给主人」）
-            let reportFile = '', reportText = '';
-            try {
-              const fsmod = await import('node:fs');
-              const pathmod = await import('node:path');
-              const cand = real.find((f) => !f.dir && /回给主人|汇报|report|summary/i.test(f.name) && /\.(txt|md)$/i.test(f.name));
-              if (cand) {
-                reportFile = cand.name;
-                reportText = fsmod.readFileSync(pathmod.join(entry.workDir, cand.name), 'utf8').slice(0, 2500);
-              }
-            } catch { /* 读不到就算了 */ }
+            const res = await pollDshTask(sessionId, entry.workDir, { timeoutMs: 20000, intervalMs: 5000 });
+            if (!active()) break;
+            if (!res.done) {
+              const ageMs = Date.now() - (entry.submittedAt || Date.now());
+              if (ageMs < 5 * 60 * 1000 || !['missing', 'idle'].includes(res.state)) continue;
+              const why = res.state === 'missing' ? 'DSH 侧找不到这个任务会话' : '任务提交后一直没有开始执行';
+              const result = await this.sender.sendTextBatch(entry.chatKey, '⚠️ 刚才的 DSH 任务未开始：' + why + '。');
+              if (result.sent.length) markDshReported(sessionId);
+              continue;
+            }
 
-            // 唤起白鲸本人：把任务回执注入上下文，让它用自己的话精简汇报
-            this.emit('log', { text: '[DSH任务] 完成，唤起白鲸汇报: ' + entry.workDir + ' 依据=' + (res.reason || '') });
-            // 注意：这里 await——汇报成功后才把条目从待汇报表移除，
-            // 若汇报失败则保留条目，下一轮 tick 会重试（避免"跑完了但没人说"）。
-            await this.wake(chatKey, {
+            const files = (res.files || []).filter((file) => (file.dir ? file.entries > 0 : file.size > 0));
+            const report = files.find((file) => !file.dir && /回给主人|汇报|report|summary/i.test(file.name) && /\.(txt|md)$/i.test(file.name));
+            let reportText = '';
+            if (report) {
+              const reportPath = resolveDshOutputFile(entry.workDir, report.name);
+              if (reportPath) {
+                const fd = fs.openSync(reportPath, 'r');
+                try {
+                  const data = Buffer.alloc(10000);
+                  const count = fs.readSync(fd, data);
+                  reportText = data.subarray(0, count).toString('utf8').slice(0, 2500);
+                } finally {
+                  fs.closeSync(fd);
+                }
+              }
+            }
+
+            const result = await this.wake(entry.chatKey, {
               proactive: true,
               taskContext: {
                 kind: 'DSH 后台任务',
                 name: entry.taskName || '',
                 taskText: entry.taskText || '',
                 workDir: entry.workDir,
-                files: normFiles,
-                empty: !real.length,
-                reportFile,
+                files: files.map((file) => ({ name: file.name, size: file.size || 0, dir: !!file.dir })),
+                empty: !files.length,
+                reportFile: report?.name || '',
                 reportText
               }
             });
-            unregisterDshTask(sessionId);
-            if (real.length) markTaskCompleted(entry.workDir);
-          } catch (e) {
-            this.emit('log', { text: '[DSH任务] 汇报失败（下轮重试）: ' + (e?.message || e) });
+            if (result.sent > 0) {
+              markDshReported(sessionId);
+              if (files.length) markTaskCompleted(entry.workDir);
+            }
+          } catch (error) {
+            this.emit('log', { text: '[DSH任务] 汇报失败（下轮重试）: ' + (error?.message || error) });
           }
         }
-      } catch (e) {
-        this.emit('log', { text: '[DSH watcher] ' + (e?.message || e) });
-      }
-      // 产物时效：清理超过 1 小时的已完成任务目录
-      try {
-        const removed = cleanupExpiredProducts();
-        if (removed.length) this.emit('log', { text: '[DSH产物清理] 已删除过期产物: ' + removed.join(', ') });
-      } catch (e) {
-        this.emit('log', { text: '[DSH产物清理] ' + (e?.message || e) });
+        if (active()) cleanupExpiredProducts();
+      } catch (error) {
+        this.emit('log', { text: '[DSH watcher] ' + (error?.message || error) });
+      } finally {
+        checking = false;
       }
     };
     this.dshWatcherTimer = setInterval(tick, 10000);
-    if (this.dshWatcherTimer.unref) this.dshWatcherTimer.unref();
+    this.dshWatcherTimer.unref?.();
   }
 
   stopDshWatcher() {
-    if (this.dshWatcherTimer) { clearInterval(this.dshWatcherTimer); this.dshWatcherTimer = null; }
+    if (this.dshWatcherTimer) clearInterval(this.dshWatcherTimer);
+    this.dshWatcherTimer = null;
   }
 
   statusSummary() {

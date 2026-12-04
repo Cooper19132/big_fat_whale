@@ -9,6 +9,7 @@ import http from 'node:http';
 import net from 'node:net';
 import fs from 'node:fs';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { getConfig, updateConfig, ROOT, DATA_DIR } from './config.js';
@@ -30,6 +31,9 @@ import { QrRefreshGuard } from './qr-refresh-guard.js';
 import { OneBotHealth } from './onebot-health.js';
 import { ScheduledTaskRunner } from './scheduled-tasks.js';
 import { createEventBus, todayKey } from './util.js';
+import { allowConsoleRequest, createConsoleAuth, publicConfig, publicProvider } from './console-auth.js';
+import { safeFetchToFile } from './safe-fetch.js';
+import { isManagedDshOutputDirectory, resolveDshOutputFile } from './dsh-task.js';
 
 // 全局 fetch（undici）默认连接建立超时只有 10 秒，openrouter.ai 这类海外端点
 // 握手慢时会直接报 "Connect Timeout Error ... timeout: 10000ms"（注意这不是
@@ -63,21 +67,28 @@ function allowed(kind, id, cfg) {
  * （桌面侧已限制 URL 白名单 + 改配置前自动备份），避免两处重复实现。
  */
 async function deskApi(pathname, method = 'GET', body) {
-  const cfgPath = '/path/to/desktop-app/data/config.json';
-  let token = '';
-  try {
-    token = JSON.parse(fs.readFileSync(cfgPath, 'utf8')).authToken || '';
-  } catch (error) {
-    throw new Error('读不到桌面令牌（' + cfgPath + '）');
+  const cfg = getConfig().accountsBridge;
+  if (!cfg?.enabled || !cfg.baseUrl) throw new Error('尚未配置桌面账号管理服务');
+  const url = new URL(cfg.baseUrl);
+  if (url.username || url.password || (url.protocol !== 'https:' &&
+      !(url.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)))) {
+    throw new Error('桌面账号管理服务必须使用 HTTPS 或 HTTP 回环地址');
+  }
+  let token = String(process.env[cfg.tokenEnv || 'ACCOUNTS_BRIDGE_TOKEN'] || '');
+  if (!token && cfg.tokenFile) {
+    const raw = fs.readFileSync(cfg.tokenFile, 'utf8').trim();
+    token = raw.startsWith('{') ? String(JSON.parse(raw).authToken || '') : raw;
   }
   if (!token) throw new Error('桌面令牌为空');
-  const res = await fetch('http://127.0.0.1:8090' + pathname, {
+  const res = await fetch(new URL(pathname, url), {
     method,
     headers: { 'Content-Type': 'application/json', 'X-Desk-Token': token },
     body: body ? JSON.stringify(body) : undefined,
+    redirect: 'error',
     signal: AbortSignal.timeout(30000)
   });
   const data = await res.json().catch(() => ({}));
+  if (!res.ok || data?.ok === false) throw new Error(String(data?.error || `HTTP ${res.status}`));
   return data?.data !== undefined ? data.data : data;
 }
 
@@ -85,6 +96,7 @@ export function createApp({ log = console.log } = {}) {
   const cfg = getConfig();
   const bus = createEventBus();
   const sseClients = new Set();
+  const consoleAuth = createConsoleAuth();
 
   // ── SnowLuma 程序目录与进程管理 ──
   function snowlumaDir() {
@@ -367,9 +379,16 @@ export function createApp({ log = console.log } = {}) {
     return null;
   }
 
-  async function resolveReply(messageId) {
+  async function resolveReply(chatKey, messageId) {
+    const [kind, chatId] = chatKey.split(':');
+    const known = store.findByMid(chatKey, messageId);
+    if (known) {
+      const senderId = known.self ? String(onebot.selfId || '') : known.senderId;
+      return { mid: messageId, sender: known.senderName, senderId, text: known.text.slice(0, 120) };
+    }
     try {
       const msg = await onebot.getMsg(messageId);
+      if (!msg || (kind === 'group' ? String(msg.group_id) !== chatId : msg.group_id != null)) return { mid: messageId };
       const senderName = msg?.sender?.card || msg?.sender?.nickname || '';
       const senderId = String(msg?.sender?.user_id ?? msg?.user_id ?? '');
       let text = '';
@@ -378,36 +397,44 @@ export function createApp({ log = console.log } = {}) {
       } else if (typeof msg?.message === 'string') {
         text = msg.message;
       }
-      return { sender: String(senderName), senderId, text: String(text).slice(0, 120) };
+      return { mid: messageId, sender: String(senderName), senderId, text: String(text).slice(0, 120) };
     } catch {
-      return null;
+      return { mid: messageId };
     }
   }
 
   /** 把视频下载到 data/inbox/video-<mid>.mp4 并回填路径。 */
+  const videoDownloads = new Set();
   async function persistVideo(chatKey, mid, media) {
     const src = media.find((m) => m.kind === 'video' && m.url);
     if (!src) return;
     const url = /^https?:\/\//i.test(String(src.url || '')) ? String(src.url) : '';
     if (!url) return;
+    const id = String(mid ?? '');
+    if (!/^-?\d+$/.test(id)) return;
     const dir = path.join(DATA_DIR, 'inbox');
     fs.mkdirSync(dir, { recursive: true });
-    const dest = path.join(dir, `video-${String(mid || Date.now())}.mp4`);
+    const dest = path.join(dir, `video-${id}.mp4`);
     if (fs.existsSync(dest) && fs.statSync(dest).size > 1024) {
       store.markVideoLocal(chatKey, mid, dest);
       return;
     }
-    const res = await fetch(url, {
-      headers: { 'User-Agent': 'Mozilla/5.0' },
-      signal: AbortSignal.timeout(180000)
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const buf = Buffer.from(await res.arrayBuffer());
-    if (!buf.length) throw new Error('空文件');
-    if (buf.length > 80 * 1024 * 1024) throw new Error(`超过 80MB（${Math.round(buf.length / 1048576)}MB）`);
-    fs.writeFileSync(dest, buf);
-    store.markVideoLocal(chatKey, mid, dest);
-    log(`[视频] 已落盘 ${path.basename(dest)}（${Math.round(buf.length / 1024)}KB）`);
+    if (videoDownloads.has(id) || videoDownloads.size >= 2) return;
+    videoDownloads.add(id);
+    const tmp = dest + '.' + randomUUID() + '.tmp';
+    try {
+      const result = await safeFetchToFile(url, tmp, {
+        maxBytes: 80 * 1024 * 1024,
+        signal: AbortSignal.timeout(180000)
+      });
+      if (!result.bytes) throw new Error('空文件');
+      fs.renameSync(tmp, dest);
+      store.markVideoLocal(chatKey, mid, dest);
+      log(`[视频] 已落盘 ${path.basename(dest)}（${Math.round(result.bytes / 1024)}KB）`);
+    } finally {
+      videoDownloads.delete(id);
+      fs.rmSync(tmp, { force: true });
+    }
   }
 
   // 群聊「自主接话」节流：概率 + 最小间隔 + 每日上限
@@ -431,7 +458,7 @@ export function createApp({ log = console.log } = {}) {
     if (!(prob > 0)) return false;
     const minGap = eff.minGap;
     const cap = eff.cap;
-    const today = new Date().toISOString().slice(0, 10);
+    const today = todayKey();
     const st = autoWakeState.get(chatKey) || { lastAt: 0, day: today, count: 0 };
     if (st.day !== today) { st.day = today; st.count = 0; }
     const now = Date.now();
@@ -454,18 +481,27 @@ export function createApp({ log = console.log } = {}) {
     const senderId = String(event.sender?.user_id ?? event.user_id ?? '');
     const senderName = String(event.sender?.card || event.sender?.nickname || senderId || '');
     const media = segments ? extractMediaFromSegments(segments) : [];
+    const chatKey = kind + ':' + id;
+    const mentionIds = segments ? [...new Set(segments.filter((s) => s?.type === 'at')
+      .map((s) => String(s.data?.qq ?? '')).filter((qq) => qq === 'all' || /^[1-9]\d*$/.test(qq)))] : null;
+    const quotedSegment = segments?.find((s) => s?.type === 'reply' && /^-?[1-9]\d*$/.test(String(s.data?.id)));
+    const quotedId = quotedSegment ? String(quotedSegment.data.id) : null;
 
     let text;
+    let reply = null;
     if (segments) {
-      text = await segmentsToText(segments, {
-        resolveReply: (mid) => resolveReply(mid),
-        resolveAtName: (qq) => kind === 'group' ? resolveAtName(id, qq) : null
-      });
+      [text, reply] = await Promise.all([
+        segmentsToText(segments, {
+          includeReply: false,
+          resolveAtName: (qq) => kind === 'group' ? resolveAtName(id, qq) : null
+        }),
+        quotedId ? resolveReply(chatKey, quotedId) : null
+      ]);
     } else {
       text = String(event.raw_message ?? event.message ?? '').trim();
     }
 
-    if (!text && !media.length) return;
+    if (!text && !media.length && !reply) return;
     // 合并转发：自动展开内容写进文本（含内层 content，限条数/字数）
     if (segments && segments.some((x) => x?.type === 'forward')) {
       try {
@@ -475,13 +511,14 @@ export function createApp({ log = console.log } = {}) {
         log('[转发] 展开失败:', e?.message ?? e);
       }
     }
-    const chatKey = kind + ':' + id;
     store.appendIncoming(chatKey, {
       mid: event.message_id,
       ts: event.time ? Math.round(Number(event.time) * 1000) : Date.now(),
       senderId,
       senderName,
-      text: text || '[图片]' ,
+      text: text || (media.length ? '[图片]' : ''),
+      reply,
+      mentionIds,
       media
     });
     emit('chat-update', chatKey);
@@ -497,24 +534,7 @@ export function createApp({ log = console.log } = {}) {
     if (media.some((m) => m.kind === 'video' && m.url)) {
       persistVideo(chatKey, event.message_id, media).catch((e) => log('[视频] 落盘失败:', e?.message ?? e));
     }
-    // 群聊策略（groupOnlyAt，默认开）：@ 了机器人的消息**必唤醒**；
-    // 未 @ 的按 groupAutoReplyProbability 低概率放行，让它有机会自主接话。
-    // 未放行的消息照样入库（作为【过去状态】上下文），只是不触发运行。
-    if (kind === 'group') {
-      const eff = effectiveGroupCfg(chatKey, cfgNow);
-      if (eff.onlyAt) {
-        const selfId = String(onebot.selfId || '');
-        const ated = !!segments && segments.some(
-          (s) => s.type === 'at' && String(s.data?.qq ?? '') === selfId
-        );
-        if (!ated && !allowAutoWake(chatKey, cfgNow)) return;
-      } else {
-        // 该群关了 onlyAt：每条消息都有机会（仍受概率/间隔/上限约束）
-        if (!allowAutoWake(chatKey, cfgNow)) return;
-      }
-    }
-    // 夜间静默（quietHours）：群消息在设定时段内只入库、不唤醒。
-    // 目的：避免凌晨高频发言诱发 QQ 风控（2026-10-20 实测被封控一次）。
+    // 夜间静默（quietHours）：群消息在设定时段内只入库、不唤醒（先于自主接话判断，避免浪费每日额度）。
     if (kind === 'group') {
       const qh = cfgNow.quietHours || {};
       if (qh.enabled !== false) {
@@ -523,6 +543,20 @@ export function createApp({ log = console.log } = {}) {
         const end = Number(qh.end ?? 8) % 24;
         const inQuiet = start === end ? false : (start < end ? (h >= start && h < end) : (h >= start || h < end));
         if (inQuiet) return;
+      }
+    }
+    // 群聊策略（groupOnlyAt，默认开）：@ 了机器人的消息**必唤醒**；
+    // 未 @ 的按 groupAutoReplyProbability 低概率放行，让它有机会自主接话。
+    // 未放行的消息照样入库（作为【过去状态】上下文），只是不触发运行。
+    if (kind === 'group') {
+      const eff = effectiveGroupCfg(chatKey, cfgNow);
+      if (eff.onlyAt) {
+        const selfId = String(onebot.selfId || '');
+        const ated = !!selfId && mentionIds?.includes(selfId);
+        if (!ated && !allowAutoWake(chatKey, cfgNow)) return;
+      } else {
+        // 该群关了 onlyAt：每条消息都有机会（仍受概率/间隔/上限约束）
+        if (!allowAutoWake(chatKey, cfgNow)) return;
       }
     }
     orchestrator.onIncoming(chatKey);
@@ -603,20 +637,32 @@ export function createApp({ log = console.log } = {}) {
     return text ? JSON.parse(text) : {};
   }
 
-  function authorize(req) {
-    const token = String(getConfig().server?.token ?? '');
-    if (!token) return true;
-    const url = new URL(req.url, 'http://127.0.0.1');
-    return req.headers['x-console-token'] === token || url.searchParams.get('token') === token;
-  }
-
   async function handleHttp(req, res) {
     const url = new URL(req.url, 'http://127.0.0.1');
     const pathname = url.pathname;
+    const serverConfig = getConfig().server;
+    if (!allowConsoleRequest(req, serverConfig)) return json(res, 403, { error: '请求来源无权使用控制台' });
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    const token = String(serverConfig?.token ?? '').trim();
+
+    if (pathname.startsWith('/api/') && !['GET', 'HEAD'].includes(req.method)) {
+      const contentType = String(req.headers['content-type'] || '').split(';', 1)[0].trim().toLowerCase();
+      if (contentType !== 'application/json') return json(res, 415, { error: '请使用 application/json' });
+    }
+    if (pathname === '/api/auth' && req.method === 'POST') {
+      const body = await readBody(req);
+      const cookie = consoleAuth.login(req, token, body?.token);
+      if (!cookie) return json(res, 401, { error: '控制台令牌无效' });
+      res.setHeader('Set-Cookie', cookie);
+      return json(res, 200, { ok: true });
+    }
+    if (pathname.startsWith('/api/') && !consoleAuth.authorize(req, token)) {
+      return json(res, 401, { error: '控制台需要登录' });
+    }
 
     // SSE
     if (pathname === '/api/events' && req.method === 'GET') {
-      if (!authorize(req)) return json(res, 401, { error: '未授权' });
       res.writeHead(200, {
         'content-type': 'text/event-stream',
         'cache-control': 'no-cache',
@@ -629,7 +675,6 @@ export function createApp({ log = console.log } = {}) {
     }
 
     if (pathname.startsWith('/api/')) {
-      if (!authorize(req)) return json(res, 401, { error: '未授权' });
       const method = req.method;
       const cfgNow = getConfig();
 
@@ -645,7 +690,7 @@ export function createApp({ log = console.log } = {}) {
             // 账号级健康（与"WS 是否连上"不同：账号离线时 WS 仍可能连着）
             account: onebotHealth.snapshot(),
             // 综合结论：WS 连着 **且** 账号在线，才算真正可用
-            healthy: !!onebot.connected && onebotHealth.snapshot().online !== false
+            healthy: !!onebot.connected && onebotHealth.snapshot().online === true
           },
           snowluma: {
             dir: snowlumaDir(),
@@ -669,7 +714,11 @@ export function createApp({ log = console.log } = {}) {
         try {
           if (!fs.existsSync(p)) return json(res, 200, { error: '还没有检查记录，点「立即检查」或等每日 05:00' });
           const data = JSON.parse(fs.readFileSync(p, 'utf8'));
-          try { data.health = JSON.parse(fs.readFileSync('/home/admin/backups/health.json', 'utf8')); } catch {}
+          try {
+            data.health = JSON.parse(fs.readFileSync('/home/admin/backups/health.json', 'utf8'));
+            const checkedAt = Date.parse(data.health.checkedAt);
+            data.health.stale = !Number.isFinite(checkedAt) || Date.now() - checkedAt > 15 * 60 * 1000;
+          } catch {}
           return json(res, 200, data);
         } catch (err) {
           return json(res, 500, { error: String(err.message || err) });
@@ -975,7 +1024,6 @@ export function createApp({ log = console.log } = {}) {
           id: p.id,
           displayName: p.displayName,
           baseURL: p.baseURL,
-          apiKey: p.apiKey || '',
           apiKeyFrom: p.apiKeyFrom || '',
           needsBaseUrl: p.needsBaseUrl === true,
           hasKey: !!p.apiKey,
@@ -992,7 +1040,9 @@ export function createApp({ log = console.log } = {}) {
           const body = await readBody(req);
           const cfgNow = getConfig();
           const baseUrl = String(body.baseUrl || cfgNow.api.baseUrl || '');
-          const apiKey = body.apiKey !== undefined ? String(body.apiKey ?? '') : String(cfgNow.api.apiKey || '');
+          const currentUrl = String(cfgNow.api.baseUrl || '').replace(/\/+$/, '');
+          const sameEndpoint = baseUrl.replace(/\/+$/, '') === currentUrl;
+          const apiKey = body.apiKey !== undefined ? String(body.apiKey ?? '') : sameEndpoint ? String(cfgNow.api.apiKey || '') : '';
           const models = await fetchModelsFrom(baseUrl, apiKey);
           return json(res, 200, { ok: true, models });
         } catch (error) {
@@ -1019,9 +1069,10 @@ export function createApp({ log = console.log } = {}) {
       if (pathname === '/api/providers/test-chat' && method === 'POST') {
         try {
           const body = await readBody(req);
+          const baseUrl = String(body.baseUrl ?? '');
           const result = await testModelChat({
-            baseUrl: String(body.baseUrl ?? ''),
-            apiKey: String(body.apiKey ?? ''),
+            baseUrl,
+            apiKey: String(body.apiKey ?? (baseUrl === cfgNow.api?.baseUrl ? cfgNow.api.apiKey : '') ?? ''),
             model: String(body.model ?? '')
           });
           return json(res, 200, { ok: true, result });
@@ -1039,7 +1090,7 @@ export function createApp({ log = console.log } = {}) {
             apiKey: String(body.apiKey ?? ''),
             models: body.models || []
           });
-          return json(res, 200, { ok: true, ...r });
+          return json(res, 200, { ok: true, created: r.created, provider: publicProvider(r.provider) });
         } catch (error) {
           return json(res, 400, { ok: false, error: String(error?.message ?? error) });
         }
@@ -1051,7 +1102,7 @@ export function createApp({ log = console.log } = {}) {
           const body = await readBody(req);
           const p = addModelsToProvider(String(body.providerId ?? ''), body.models || []);
           if (!p) return json(res, 404, { ok: false, error: '提供商不存在' });
-          return json(res, 200, { ok: true, provider: p });
+          return json(res, 200, { ok: true, provider: publicProvider(p) });
         } catch (error) {
           return json(res, 400, { ok: false, error: String(error?.message ?? error) });
         }
@@ -1063,7 +1114,7 @@ export function createApp({ log = console.log } = {}) {
           const body = await readBody(req);
           const p = removeModelFromProvider(String(body.providerId ?? ''), String(body.modelId ?? ''));
           if (!p) return json(res, 404, { ok: false, error: '提供商或模型不存在' });
-          return json(res, 200, { ok: true, provider: p });
+          return json(res, 200, { ok: true, provider: publicProvider(p) });
         } catch (error) {
           return json(res, 400, { ok: false, error: String(error?.message ?? error) });
         }
@@ -1121,16 +1172,41 @@ export function createApp({ log = console.log } = {}) {
       }
 
       if (pathname === '/api/config' && method === 'GET') {
-        return json(res, 200, cfgNow);
+        return json(res, 200, publicConfig(cfgNow));
       }
 
       if (pathname === '/api/config' && method === 'POST') {
         const patch = await readBody(req);
+        if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+          return json(res, 400, { error: '配置必须是对象' });
+        }
+        // 这些服务访问边界由服务器配置文件管理，控制台本身不能修改。
+        if ('server' in patch) {
+          if (!patch.server || typeof patch.server !== 'object' || Array.isArray(patch.server)) {
+            return json(res, 400, { error: 'server 必须是对象' });
+          }
+          patch.server = Object.fromEntries(Object.entries(patch.server)
+            .filter(([key]) => ['port', 'autoStart', 'closeToTray'].includes(key)));
+        }
+        delete patch.accountsBridge;
+        if (typeof patch.api?.apiKey === 'string' && !('provider' in patch.api) && cfgNow.api?.provider) {
+          patch.providers = currentProviders().map((provider) => provider.id === cfgNow.api.provider
+            ? { ...provider, apiKey: patch.api.apiKey, apiKeyFrom: 'manual' } : provider);
+        }
         const next = updateConfig(patch);
         store.setMaxPerChat(next.store?.maxMessagesPerChat ?? 2000);
         if (next.proactive?.enabled) orchestrator.startProactiveLoop(); else orchestrator.stopProactiveLoop();
         emit('status', { configUpdated: true });
-        return json(res, 200, { ok: true, config: next });
+        return json(res, 200, { ok: true, config: publicConfig(next) });
+      }
+
+      if (pathname === '/api/providers/select' && method === 'POST') {
+        const { providerId, model } = await readBody(req);
+        const provider = currentProviders().find((p) => p.id === providerId && p.models.includes(model));
+        if (!provider) return json(res, 400, { error: '模型不在提供商目录中' });
+        updateConfig({ api: { provider: provider.id, model, baseUrl: provider.baseURL, apiKey: provider.apiKey || '' } });
+        emit('status', { configUpdated: true });
+        return json(res, 200, { ok: true });
       }
 
       if (pathname === '/api/models' && method === 'GET') {
@@ -1164,10 +1240,14 @@ export function createApp({ log = console.log } = {}) {
       if (chatMsgMatch && method === 'GET') {
         const chatKey = `${chatMsgMatch[1]}:${chatMsgMatch[2]}`;
         const limit = Math.min(500, Math.max(1, Number(url.searchParams.get('limit')) || 100));
-        const messages = store.recent(chatKey, { limit }).map((m) => ({
-          id: m.id, mid: m.mid, ts: m.ts, senderId: m.senderId, senderName: m.senderName,
-          text: m.text, self: m.self, read: m.read, reply: m.reply
-        }));
+        const messages = store.recent(chatKey, { limit }).map((m) => {
+          const quote = [m.reply?.sender, m.reply?.text].filter(Boolean).join('：');
+          const prefix = quote ? `[引用 ${quote}]` : (m.reply?.mid ? `[引用 #${m.reply.mid}]` : '');
+          return {
+            id: m.id, mid: m.mid, ts: m.ts, senderId: m.senderId, senderName: m.senderName,
+            text: prefix + m.text, self: m.self, read: m.read, reply: m.reply
+          };
+        });
         return json(res, 200, { chatKey, messages });
       }
 
@@ -1180,10 +1260,7 @@ export function createApp({ log = console.log } = {}) {
           return json(res, 200, {
             provider: String(cfg.webSearch?.provider || 'auto'),
             envCount,
-            configKeys: arr.map((k) => {
-              const s = String(k || '');
-              return s ? (s.slice(0, 6) + '****' + s.slice(-4)) : '';
-            }),
+            configKeys: arr.map((k) => k ? '****' : ''),
             configKeyCount: arr.filter((x) => String(x || '').trim()).length,
             total: envCount + arr.filter((x) => String(x || '').trim()).length
           });
@@ -1205,7 +1282,9 @@ export function createApp({ log = console.log } = {}) {
           const hadMasked = rawKeys.some((k) => k.includes('****'));
           const prev = Array.isArray(getConfig().webSearch?.anysearchKeys) ? getConfig().webSearch.anysearchKeys : [];
           let next;
-          if (newOnes.length) {
+          if (body.editByPosition === true) {
+            next = rawKeys.map((value, index) => value === '****' ? prev[index] : value).filter(Boolean);
+          } else if (newOnes.length) {
             // 有新填的：替换（若同时含遮影项，说明用户想保留其余，这里简单起见以新值为准）
             next = newOnes;
           } else if (hadMasked) {
@@ -1288,8 +1367,16 @@ export function createApp({ log = console.log } = {}) {
         try {
           const body = await readBody(req).catch(() => ({}));
           const workDir = String(body.workDir ?? '').trim();
-          const chatKey = String(body.chatKey ?? 'private:123456789').trim();
+          const master = String(cfgNow.masterQQ || '');
+          const chatKey = String(body.chatKey ?? `private:${master}`).trim();
           if (!workDir) return json(res, 400, { ok: false, error: 'workDir 必填' });
+          const target = /^(group|private):(\d+)$/.exec(chatKey);
+          if (!target || !allowed(target[1], target[2], cfgNow)) {
+            return json(res, 403, { ok: false, error: '目标会话未授权' });
+          }
+          if (!isManagedDshOutputDirectory(workDir)) {
+            return json(res, 400, { ok: false, error: '目录不是已登记的任务产物目录' });
+          }
           const fsmod = await import('node:fs');
           const pathmod = await import('node:path');
           if (!fsmod.existsSync(workDir)) return json(res, 404, { ok: false, error: '目录不存在' });
@@ -1297,6 +1384,7 @@ export function createApp({ log = console.log } = {}) {
           const files = [];
           for (const it of items) {
             const p = pathmod.join(workDir, it.name);
+            if (it.isSymbolicLink()) continue;
             if (it.isDirectory()) {
               let n = 0; try { n = fsmod.readdirSync(p).length; } catch {}
               files.push({ name: it.name + '/', size: 0, dir: true, entries: n });
@@ -1310,9 +1398,19 @@ export function createApp({ log = console.log } = {}) {
           const cand = real.find((f) => !f.dir && /回给主人|汇报|report|summary/i.test(f.name) && /\.(txt|md)$/i.test(f.name));
           if (cand) {
             reportFile = cand.name;
-            try { reportText = fsmod.readFileSync(pathmod.join(workDir, cand.name), 'utf8').slice(0, 2500); } catch {}
+            const validated = resolveDshOutputFile(workDir, cand.name);
+            if (validated) {
+              let fd;
+              try {
+                fd = fsmod.openSync(validated, 'r');
+                const text = Buffer.alloc(10000);
+                const count = fsmod.readSync(fd, text, 0, text.length, 0);
+                reportText = text.toString('utf8', 0, count).slice(0, 2500);
+              } catch { /* 汇报仍可使用产物列表 */ }
+              finally { if (fd !== undefined) fsmod.closeSync(fd); }
+            }
           }
-          orchestrator.wake(chatKey, {
+          const outcome = await orchestrator.wake(chatKey, {
             proactive: true,
             taskContext: {
               kind: 'DSH 后台任务（补报）',
@@ -1321,8 +1419,11 @@ export function createApp({ log = console.log } = {}) {
               workDir, files: real, empty: !real.length,
               reportFile, reportText
             }
-          }).catch(() => {});
-          return json(res, 200, { ok: true, fileCount: real.length, reportFile });
+          });
+          if (!outcome?.sent) {
+            return json(res, 409, { ok: false, status: outcome?.status || 'unknown', error: '汇报尚未发出' });
+          }
+          return json(res, 200, { ok: true, fileCount: real.length, reportFile, sent: outcome.sent });
         } catch (error) {
           return json(res, 502, { ok: false, error: String(error?.message ?? error) });
         }
@@ -1331,6 +1432,7 @@ export function createApp({ log = console.log } = {}) {
       const chatWakeMatch = /^\/api\/chats\/(group|private)_(\d+)\/wake$/.exec(pathname);
       if (chatWakeMatch && method === 'POST') {
         const chatKey = `${chatWakeMatch[1]}:${chatWakeMatch[2]}`;
+        if (!allowed(chatWakeMatch[1], chatWakeMatch[2], cfgNow)) return json(res, 403, { error: '目标会话未授权' });
         const ok = orchestrator.forceWake(chatKey);
         return json(res, 200, { ok });
       }
@@ -1338,6 +1440,7 @@ export function createApp({ log = console.log } = {}) {
       // 手动发一条测试消息（不走模型，直接经 OneBot 发出，用于配置后验证链路）
       const chatTestSendMatch = /^\/api\/chats\/(group|private)_(\d+)\/test-send$/.exec(pathname);
       if (chatTestSendMatch && method === 'POST') {
+        if (!allowed(chatTestSendMatch[1], chatTestSendMatch[2], cfgNow)) return json(res, 403, { error: '目标会话未授权' });
         const body = await readBody(req);
         const text = String(body.text ?? '').trim();
         if (!text) return json(res, 400, { error: '消息内容为空' });
@@ -1355,8 +1458,8 @@ export function createApp({ log = console.log } = {}) {
       const chatReadMatch = /^\/api\/chats\/(group|private)_(\d+)\/mark-read$/.exec(pathname);
       if (chatReadMatch && method === 'POST') {
         const chatKey = `${chatReadMatch[1]}:${chatReadMatch[2]}`;
-        const drained = store.drainUnread(chatKey);
-        return json(res, 200, { ok: true, marked: drained.length });
+        const marked = store.markAllRead(chatKey);
+        return json(res, 200, { ok: true, marked });
       }
 
       if (pathname === '/api/pause' && method === 'POST') {
@@ -1375,7 +1478,7 @@ export function createApp({ log = console.log } = {}) {
         orchestrator.setPaused(false);
         const marked = {};
         for (const chatKey of store.listChats()) {
-          const n = store.drainUnread(chatKey).length;
+          const n = store.markAllRead(chatKey);
           if (n > 0) marked[chatKey] = n;
         }
         emit('chat-update', '*');
@@ -1438,7 +1541,7 @@ export function createApp({ log = console.log } = {}) {
     });
   }
 
-  async function start() {
+  async function start({ onListen } = {}) {
     // 先把 HTTP 服务拉起来，让窗口/浏览器立刻能加载页面（loading 壳）
     const basePort = Number(getConfig().server?.port) || 3210;
     let port = null;
@@ -1453,6 +1556,7 @@ export function createApp({ log = console.log } = {}) {
       }
     }
     if (port == null) throw lastError ?? new Error('无法监听端口');
+    onListen?.(port);
 
     // 启动账号健康探针（60 秒一次）
     onebotHealth.start();
@@ -1483,6 +1587,7 @@ export function createApp({ log = console.log } = {}) {
       onebot.httpToken = String(c.snowluma?.httpAccessToken || c.snowluma?.accessToken || '');
     }
     await onebot.connect();
+    orchestrator.recoverInterrupted();
     if (getConfig().proactive?.enabled) orchestrator.startProactiveLoop();
     orchestrator.startDshWatcher(); // DSH 任务完成汇报 watcher
     scheduledRunner.start();   // 通用定时任务调度器
@@ -1496,7 +1601,10 @@ export function createApp({ log = console.log } = {}) {
     onebotHealth.stop();
     qrGuard.stop();
     await orchestrator.abortAll();
+    orchestrator.stopDshWatcher();
+    scheduledRunner.stop();
     onebot.close();
+    for (const response of sseClients) response.end();
     server.close();
     // 内置启动的 SnowLuma：QQ Agent 退出时一并关掉，避免留一个无窗口的后台进程
     try { snowlumaProc?.kill(); } catch { /* ignore */ }

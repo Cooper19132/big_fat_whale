@@ -6,6 +6,7 @@ import crypto from 'node:crypto';
 import { DATA_DIR } from './config.js';
 
 const SESSIONS_DIR = path.join(DATA_DIR, 'sessions');
+const USAGE_DIR = path.join(DATA_DIR, 'usage');
 
 export function newSessionId() {
   return `${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`;
@@ -124,44 +125,41 @@ export class SessionRegistry {
 
   /** 今日 token 统计（含运行中的）。 */
   todayUsage(dayKey) {
-    let promptTokens = 0;
-    let completionTokens = 0;
-    let totalTokens = 0;
-    let runs = 0;
-    // 结束的会话记在汇总文件里
-    try {
-      const data = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'usage-today.json'), 'utf8'));
-      if (data?.dayKey === dayKey) {
-        promptTokens = data.promptTokens || 0;
-        completionTokens = data.completionTokens || 0;
-        totalTokens = data.totalTokens || 0;
-        runs = data.runs || 0;
-      }
-    } catch { /* 无记录 */ }
+    const data = this.#readUsage(dayKey);
     // 加上运行中的
     for (const s of this.current.values()) {
-      promptTokens += s.usage.promptTokens;
-      completionTokens += s.usage.completionTokens;
-      totalTokens += s.usage.totalTokens;
+      if (localDayKey(s.startedAt) !== dayKey) continue;
+      data.promptTokens += s.usage.promptTokens;
+      data.completionTokens += s.usage.completionTokens;
+      data.totalTokens += s.usage.totalTokens;
     }
-    return { dayKey, promptTokens, completionTokens, totalTokens, runs };
+    return data;
   }
 
-  /** 在会话结束时累加今日用量。 */
-  #bumpTodayUsage(s) {
-    const dayKey = localDayKey(s.startedAt);
-    let data = { dayKey, promptTokens: 0, completionTokens: 0, totalTokens: 0, runs: 0 };
-    try {
-      const parsed = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'usage-today.json'), 'utf8'));
-      if (parsed?.dayKey === dayKey) data = parsed;
-    } catch { /* 新的一天 */ }
-    data.promptTokens += s.usage.promptTokens;
-    data.completionTokens += s.usage.completionTokens;
-    data.totalTokens += s.usage.totalTokens;
-    data.runs += 1;
-    const tmp = path.join(DATA_DIR, 'usage-today.json.tmp');
+  #readUsage(dayKey) {
+    const empty = { dayKey, promptTokens: 0, completionTokens: 0, totalTokens: 0, runs: 0 };
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dayKey)) return empty;
+    for (const file of [path.join(USAGE_DIR, `${dayKey}.json`), path.join(DATA_DIR, 'usage-today.json')]) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+        if (parsed?.dayKey === dayKey) return { ...empty, ...parsed };
+      } catch { /* 没有可读的记录 */ }
+    }
+    return empty;
+  }
+
+  recordUsage(usage, { startedAt = Date.now(), runs = 0 } = {}) {
+    const dayKey = localDayKey(startedAt);
+    const data = this.#readUsage(dayKey);
+    data.promptTokens += Number(usage.promptTokens) || 0;
+    data.completionTokens += Number(usage.completionTokens) || 0;
+    data.totalTokens += Number(usage.totalTokens) || 0;
+    data.runs += runs;
+    fs.mkdirSync(USAGE_DIR, { recursive: true });
+    const file = path.join(USAGE_DIR, `${dayKey}.json`);
+    const tmp = `${file}.${process.pid}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(data), 'utf8');
-    fs.renameSync(tmp, path.join(DATA_DIR, 'usage-today.json'));
+    fs.renameSync(tmp, file);
   }
 
   #persist(s) {
@@ -170,7 +168,7 @@ export class SessionRegistry {
       const tmp = `${sessionFile(s.id)}.${process.pid}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(s, null, 1), 'utf8');
       fs.renameSync(tmp, sessionFile(s.id));
-      if (s.status !== 'running') this.#bumpTodayUsage(s);
+      if (s.status !== 'running') this.recordUsage(s.usage, { startedAt: s.startedAt, runs: 1 });
     } catch (error) {
       console.error('[sessions] 持久化失败:', error?.message ?? error);
     }

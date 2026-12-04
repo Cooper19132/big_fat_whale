@@ -53,13 +53,25 @@ function loadChat(chatKey) {
     if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
     const parsed = JSON.parse(text);
     if (parsed && Array.isArray(parsed.messages)) {
-      // Processing claims are durable; a new process retries interrupted batches.
+      // Old releases marked every completed run as processing. Only retry
+      // claims created by a release that can settle a completed run.
+      let recovered = false;
       for (const m of parsed.messages) {
         if (!m.processing) continue;
-        m.read = false;
+        if (m.claimVersion === 1) {
+          m.read = false;
+          if (m.effectAttempted) m.retryExhausted = true;
+          else m.recoveredPending = true;
+        }
         delete m.processing;
-        // An external request may have succeeded before the process died.
-        if (m.effectAttempted) m.retryExhausted = true;
+        delete m.claimVersion;
+        delete m.effectAttempted;
+        recovered = true;
+      }
+      if (recovered) {
+        try { saveChat(parsed); } catch (error) {
+          console.error('[store] 无法保存恢复后的消息状态:', error?.message || error);
+        }
       }
       return parsed;
     }
@@ -104,6 +116,12 @@ export class ChatStore {
     return [...this.chats.keys()];
   }
 
+  recoveredChats() {
+    return this.listChats().filter((key) => this.#state(key).messages.some(
+      (message) => message.recoveredPending && !message.read && !message.retryExhausted
+    ));
+  }
+
   getChatMeta(chatKey) {
     const st = this.#state(chatKey);
     const unread = st.messages.filter((m) => !m.read).length;
@@ -112,7 +130,7 @@ export class ChatStore {
   }
 
   /** 追加一条收到的消息（未读）。返回写入的条目。 */
-  appendIncoming(chatKey, { mid, ts, senderId, senderName, text, reply = null, media = [] }) {
+  appendIncoming(chatKey, { mid, ts, senderId, senderName, text, reply = null, mentionIds = null, media = [] }) {
     const st = this.#state(chatKey);
     const entry = {
       id: st.nextLocalId++,
@@ -124,6 +142,7 @@ export class ChatStore {
       self: false,
       read: false,
       reply: reply || null,
+      mentionIds,
       media: Array.isArray(media) ? media : []
     };
     st.messages.push(entry);
@@ -161,20 +180,46 @@ export class ChatStore {
     // 触发批上限：积压成百上千条时只把最近 N 条当「本次唤醒」，
     // 更早的直接置为已读（仍留在历史里给【过去状态】用）——
     // 否则一次唤醒塞几千条，模型必然接不上话，还会把每轮成本顶穿（2026-11-24 事故）。
-    const cap = Math.max(1, Number(getConfig().store?.maxTriggerBatch ?? 60));
+    const requested = Number(getConfig().store?.maxTriggerBatch ?? 60);
+    const cap = Number.isFinite(requested) ? Math.max(1, Math.floor(requested)) : 60;
     const fresh = unread.length > cap ? unread.slice(-cap) : unread;
     const stale = unread.length > cap ? unread.slice(0, unread.length - cap) : [];
     for (const m of stale) m.read = true;
-    for (const m of fresh) { m.read = true; m.processing = true; }
+    for (const m of fresh) {
+      m.read = true;
+      m.processing = true;
+      m.claimVersion = 1;
+      delete m.recoveredPending;
+    }
     saveChat(st);
     return fresh;
+  }
+
+  markAllRead(chatKey, messageIds = null) {
+    const state = this.#state(chatKey);
+    const selected = messageIds && new Set(messageIds);
+    let count = 0;
+    for (const message of state.messages) {
+      if (message.read || message.processing || (selected && !selected.has(message.id))) continue;
+      message.read = true;
+      delete message.retryExhausted;
+      delete message.recoveredPending;
+      count += 1;
+    }
+    if (count) saveChat(state);
+    return count;
   }
 
   markBatchEffect(chatKey, batch) {
     const ids = new Set(batch.map(m => m.id));
     const st = this.#state(chatKey);
-    for (const m of st.messages) if (ids.has(m.id) && m.processing) m.effectAttempted = true;
-    saveChat(st);
+    let changed = false;
+    for (const m of st.messages) {
+      if (!ids.has(m.id) || !m.processing || m.effectAttempted) continue;
+      m.effectAttempted = true;
+      changed = true;
+    }
+    if (changed) saveChat(st);
   }
 
   settleBatch(chatKey, batch, { error = null, retryable = true, maxAttempts = 3 } = {}) {
@@ -183,8 +228,10 @@ export class ChatStore {
     let retry = false;
     let attempts = 0;
     for (const m of st.messages) {
-      if (!ids.has(m.id)) continue;
+      if (!ids.has(m.id) || !m.processing) continue;
+      const mayHaveActed = m.effectAttempted;
       delete m.processing;
+      delete m.claimVersion;
       delete m.effectAttempted;
       if (!error) {
         m.read = true;
@@ -194,11 +241,13 @@ export class ChatStore {
         m.read = false;
         m.retryCount = (Number(m.retryCount) || 0) + 1;
         m.lastError = String(error).slice(0, 300);
-        m.retryExhausted = !retryable || m.retryCount >= maxAttempts;
+        m.retryExhausted = mayHaveActed || !retryable || m.retryCount >= maxAttempts;
+        if (!m.retryExhausted) m.recoveredPending = true;
         retry ||= !m.retryExhausted;
         attempts = Math.max(attempts, m.retryCount);
       }
     }
+    this.#trim(st);
     saveChat(st);
     return { retry, attempts };
   }
@@ -267,16 +316,17 @@ export class ChatStore {
 
   #trim(st) {
     if (!(this.maxPerChat > 0) || st.messages.length <= this.maxPerChat) return;
-    let remove = st.messages.length - this.maxPerChat;
-    // 三轮淘汰，永远不动 self（机器人自己说过的话是引用/自我一致性的地基，
-    // 旧实现里它恰好是唯一「已读且不在处理中」的条目，于是每发一条就被删一条）。
+    let remove = st.messages.filter((message) => !message.processing).length - this.maxPerChat;
+    if (remove <= 0) return;
+    // Retain the newest self replies when possible, but do not let them fill
+    // the archive. In-flight claims may temporarily exceed the retention cap.
     const sweep = (pred) => {
       st.messages = st.messages.filter((m) => {
-        if (remove > 0 && !m.self && pred(m)) { remove--; return false; }
+        if (remove > 0 && !m.processing && pred(m)) { remove--; return false; }
         return true;
       });
     };
-    sweep((m) => m.read && !m.processing);
+    sweep((m) => m.read && !m.self);
     if (remove > 0) sweep((m) => m.read);
     if (remove > 0) sweep(() => true);
   }

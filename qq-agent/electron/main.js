@@ -3,6 +3,7 @@
 import { app, BrowserWindow, Tray, Menu, nativeImage, session } from 'electron';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import fs from 'node:fs';
 
 // Windows 上部分显卡驱动会导致渲染进程黑屏；禁用硬件加速是最稳妥的修复
 app.disableHardwareAcceleration();
@@ -34,13 +35,15 @@ function showWindow() {
   if (mainWindow) {
     mainWindow.show();
     mainWindow.focus();
-  } else {
-    createWindow(core?.lastPort ?? 3210);
+  } else if (core?.lastPort) {
+    createWindow(core.lastPort);
   }
 }
 
 function createTray() {
-  const icon = nativeImage.createFromPath(ICON_PATH);
+  const icon = fs.existsSync(ICON_PATH)
+    ? nativeImage.createFromPath(ICON_PATH)
+    : nativeImage.createFromDataURL('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR42mNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==');
   tray = new Tray(icon);
   tray.setToolTip('QQ Agent');
   tray.setContextMenu(Menu.buildFromTemplate([
@@ -117,10 +120,10 @@ app.whenReady().then(async () => {
     console.log('[window] 代理模式：direct（绕过系统代理）');
     const { createApp } = await import('../src/app.js');
     core = createApp({ log: (...args) => console.log(...args) });
-    // 窗口先于服务就绪打开，页面自带 loading，加载完自动切入控制台
-    await createWindow(core.lastPort ?? 3210);
-    const port = await core.start();
-    core.lastPort = port;
+    await core.start({ onListen(port) {
+      core.lastPort = port;
+      createWindow(port);
+    } });
     applyAutoStart();
     createTray();
   } catch (error) {

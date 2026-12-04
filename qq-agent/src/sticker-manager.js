@@ -22,6 +22,7 @@ export class StickerManager {
 
   /** 同步 QQ 收藏表情（带 TTL 缓存；force 立即刷新）。失败时退回本地缓存。 */
   async sync(force = false) {
+    this.entries = loadStickerStore();
     if (!this.enabled) return { entries: this.entries, fromCache: true, disabled: true };
     const ttl = 60000;
     const now = Date.now();
@@ -36,7 +37,7 @@ export class StickerManager {
         const fetched = Array.isArray(data) ? data : (Array.isArray(data?.data) ? data.data : null);
         if (!fetched) throw new Error('fetch_custom_face_detail 返回 data 不是数组');
         // 只有拿到合法数组才合并，避免异常响应清空本地库
-        this.entries = mergeStickerLibrary(this.entries, fetched);
+        this.entries = mergeStickerLibrary(loadStickerStore(), fetched);
         this.syncedAt = Date.now();
         saveStickerStore(this.entries);
         return { entries: this.entries, fromCache: false };
@@ -61,14 +62,14 @@ export class StickerManager {
   }
 
   note(id, patch) {
-    const result = applyStickerNote(this.entries, id, patch);
+    const result = applyStickerNote(loadStickerStore(), id, patch);
     this.entries = result.entries;
     if (result.entry) saveStickerStore(this.entries);
     return result.entry;
   }
 
   markUsed(id, context = '') {
-    const result = markStickerUsed(this.entries, id, context);
+    const result = markStickerUsed(loadStickerStore(), id, context);
     this.entries = result.entries;
     if (result.entry) saveStickerStore(this.entries);
     return result.entry;
@@ -85,6 +86,7 @@ export class StickerManager {
     }
     url = String(url || '');
     if (!url) throw new Error('该消息没有可收藏的图片地址');
+    this.entries = loadStickerStore();
     const id = `collected_${messageId}`;
     const existing = this.entries.find((e) => e.id === id);
     if (existing) {

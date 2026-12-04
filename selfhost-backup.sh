@@ -1,61 +1,66 @@
-#!/bin/bash
-# 自持运维快照：NapCat 运行时 + qq-agent 依赖清单
-# 用法：ssh ... 'bash -s' < selfhost-backup.sh
-set -u
-N=/root/Napcat/opt/QQ/resources/app/app_launcher/napcat
-Q=/root/Napcat/opt/QQ
-B=/home/admin/backups
-D=$(date +%F)
-mkdir -p "$B"
+#!/usr/bin/env bash
+# 自持运行时与离线依赖快照。
+set -euo pipefail
+umask 077
+QQ_ROOT="${BACKUP_QQ_ROOT:-/root/Napcat/opt/QQ}"
+NAPCAT="$QQ_ROOT/resources/app/app_launcher/napcat"
+AGENT="${BACKUP_AGENT_DIR:-/opt/qq-agent}"
+BACKUPS="${BACKUP_DIR:-/home/admin/backups}"
+DAY=$(date +%F)
 
-echo "== 1. NapCat 运行时快照（排除 cache/logs）=="
-sudo tar czf "$B/napcat-runtime-$D.tar.gz" \
-  --exclude="napcat/cache" --exclude="napcat/logs" \
-  -C "$(dirname "$N")" napcat 2>/dev/null
-sudo chown admin:admin "$B/napcat-runtime-$D.tar.gz"
-ls -lh "$B/napcat-runtime-$D.tar.gz" | awk '{print "   ", $5, $9}'
+mkdir -p "$BACKUPS"
+exec 9>"$BACKUPS/.selfhost-backup.lock"
+flock -n 9 || { echo "另一次备份仍在运行" >&2; exit 1; }
+stage=$(mktemp -d "$BACKUPS/.selfhost.XXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
 
-echo "== 2. 清单 + 校验和 =="
-{
-  echo "date: $D"
-  echo "host: $(hostname) $(uname -r)"
-  echo "qq_binary: $(sudo stat -c '%s bytes, mtime %y' $Q/qq 2>/dev/null)"
-  echo "qq_sha256: $(sudo sha256sum $Q/qq | cut -d' ' -f1)"
-  echo "napcat.mjs_sha256: $(sudo sha256sum $N/napcat.mjs | cut -d' ' -f1)"
-  echo "loadNapCat_sha256: $(sudo sha256sum $N/loadNapCat.js | cut -d' ' -f1)"
-  echo "native:"; sudo ls -1 $N/native | sed 's/^/  - /'
-  echo "onebot11.json:"; sudo cat $N/config/onebot11.json 2>/dev/null
-  echo "qq-agent deps:"; sudo node -e "console.log(JSON.stringify(require('/opt/qq-agent/package.json').dependencies))" 2>/dev/null
-  echo "node: $(node -v)  npm: $(npm -v 2>/dev/null)  python: $(python3 -V 2>&1)"
-  echo "chrome: $(google-chrome --version 2>/dev/null)"
-  echo "ffmpeg: $(ffmpeg -version 2>/dev/null | head -1 | cut -d' ' -f3)"
-} > "$B/manifest-$D.txt" 2>/dev/null
-chmod 644 "$B/manifest-$D.txt"
-echo "    manifest $(wc -l < "$B/manifest-$D.txt") 行"
+sha() { sudo -n sha256sum "$1" | awk '{print $1}'; }
+publish() {
+  local name="$1"
+  (cd "$stage" && sha256sum "$name" > "$name.sha256")
+  mv -- "$stage/$name" "$BACKUPS/$name"
+  mv -- "$stage/$name.sha256" "$BACKUPS/$name.sha256"
+}
 
-echo "== 2b. QQ 整包（仅当版本 sha 变了才重打，留最近 2 份）=="
-QSH=$(sudo sha256sum $Q/qq | cut -d' ' -f1)
-if ls "$B"/qq-*.tar.zst >/dev/null 2>&1 && grep -l "$QSH" "$B"/qq-*.tar.zst.sha256 2>/dev/null | head -1 | grep -q .; then
-  # sha256 文件里不会写 qq 二进制的 sha，这里改用 manifest 里的 qq_sha256 比对
-  if grep -q "qq_sha256: $QSH" "$B"/manifest-*.txt 2>/dev/null; then
-    echo "    已有同版本 QQ 包，跳过"
-  fi
-else
-  VER=$(sudo sh -c "grep -o '[0-9]\+\.[0-9]\+\.[0-9]\+-[0-9]\+' /root/Napcat/opt/QQ/resources/app/package.json | head -1")
-  VER=${VER:-unknown}
-  echo "    打包 QQ $VER …"
-  nice -n 15 sudo tar --use-compress-program="zstd -3 -T2" -cf "$B/qq-$VER-$D.tar.zst" -C /root/Napcat/opt QQ
-  sudo chown admin:admin "$B/qq-$VER-$D.tar.zst"
-  sha256sum "$B/qq-$VER-$D.tar.zst" > "$B/qq-$VER-$D.tar.zst.sha256"
-  ls -lh "$B/qq-$VER-$D.tar.zst" | awk '{print "   ", $5, $9}'
-  ls -1t "$B"/qq-*.tar.zst 2>/dev/null | tail -n +3 | xargs -r sudo rm -f
+qq_sha=$(sha "$QQ_ROOT/qq")
+napcat_sha=$(sha "$NAPCAT/napcat.mjs")
+loader_sha=$(sha "$NAPCAT/loadNapCat.js")
+sudo -n tar --exclude='napcat/cache' --exclude='napcat/logs' -czf - \
+  -C "$(dirname "$NAPCAT")" napcat > "$stage/napcat-runtime-$DAY.tar.gz"
+tar -tzf "$stage/napcat-runtime-$DAY.tar.gz" >/dev/null
+
+sudo -n tar -czf - -C "$AGENT" node_modules package-lock.json > "$stage/qq-agent-node_modules-$DAY.tar.gz"
+tar -tzf "$stage/qq-agent-node_modules-$DAY.tar.gz" >/dev/null
+
+qq_package=''
+for manifest in "$BACKUPS"/manifest-*.txt; do
+  [[ -f "$manifest" ]] || continue
+  grep -Fxq "qq_sha256: $qq_sha" "$manifest" || continue
+  grep -Fxq "napcat.mjs_sha256: $napcat_sha" "$manifest" || continue
+  grep -Fxq "loadNapCat_sha256: $loader_sha" "$manifest" || continue
+  name=$(awk '$1=="qq_package:" {print $2; exit}' "$manifest")
+  [[ "$name" =~ ^qq-[a-zA-Z0-9.-]+\.tar\.zst$ ]] || continue
+  [[ -f "$BACKUPS/$name" && -f "$BACKUPS/$name.sha256" ]] || continue
+  expected=$(awk 'NR==1 {print $1}' "$BACKUPS/$name.sha256")
+  actual=$(sha256sum "$BACKUPS/$name")
+  if [[ "$expected" == "${actual%% *}" ]]; then qq_package="$name"; break; fi
+done
+if [[ -z "$qq_package" ]]; then
+  version=$(sudo -n cat "$QQ_ROOT/resources/app/package.json" | python3 -c \
+    'import json,re,sys; version=str(json.load(sys.stdin).get("version","")); print(version if re.fullmatch(r"[0-9]+(\.[0-9]+)+(?:-[0-9]+)?",version) else "unknown")')
+  qq_package="qq-$version-$DAY.tar.zst"
+  sudo -n tar -cf - -C "$(dirname "$QQ_ROOT")" "$(basename "$QQ_ROOT")" \
+    | zstd -q -3 -T2 -o "$stage/$qq_package"
+  zstd -q -t "$stage/$qq_package"
+  publish "$qq_package"
 fi
 
-echo "== 3. qq-agent 依赖冻结包 =="
-sudo tar czf "$B/qq-agent-node_modules-$D.tar.gz" -C /opt/qq-agent node_modules package-lock.json 2>/dev/null
-sudo chown admin:admin "$B/qq-agent-node_modules-$D.tar.gz"
-ls -lh "$B/qq-agent-node_modules-$D.tar.gz" | awk '{print "   ", $5, $9}'
-
-echo "== 4. 现有备份 =="
-ls -1t "$B" | head -8 | sed 's/^/   /'
-df -h /home | tail -1 | awk '{print "   磁盘剩余", $4}'
+{
+  printf 'date: %s\nqq_sha256: %s\nnapcat.mjs_sha256: %s\nloadNapCat_sha256: %s\nqq_package: %s\n' \
+    "$DAY" "$qq_sha" "$napcat_sha" "$loader_sha" "$qq_package"
+  printf 'qq_package_sha256: %s\n' "$(awk 'NR==1 {print $1}' "$BACKUPS/$qq_package.sha256")"
+} > "$stage/manifest-$DAY.txt"
+publish "napcat-runtime-$DAY.tar.gz"
+publish "qq-agent-node_modules-$DAY.tar.gz"
+mv -- "$stage/manifest-$DAY.txt" "$BACKUPS/manifest-$DAY.txt"
+echo "运行时、依赖和校验清单已保存到 $BACKUPS。"

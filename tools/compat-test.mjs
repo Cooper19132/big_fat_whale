@@ -3,9 +3,14 @@
 // 运行：node tools/compat-test.mjs
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
-import { OneBotClient } from '../src/onebot.js';
+import path from 'node:path';
+import os from 'node:os';
+import { fileURLToPath } from 'node:url';
+import { OneBotClient } from '../qq-agent/src/onebot.js';
 
-const LOG = '/tmp/mock-onebot.jsonl';
+const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'qqagent-onebot-'));
+const LOG = path.join(temporary, 'requests.jsonl');
+process.on('exit', () => fs.rmSync(temporary, { recursive: true, force: true }));
 const results = [];
 const seen = [];
 
@@ -17,15 +22,24 @@ function check(name, fn) {
 }
 
 async function main() {
-  const mock = spawn(process.execPath, ['tools/mock-onebot.mjs'], { stdio: ['ignore', 'pipe', 'pipe'] });
-  await new Promise((resolve, reject) => {
-    const t = setTimeout(() => reject(new Error('mock 启动超时')), 8000);
-    mock.stdout.on('data', (d) => { if (String(d).includes('ready')) { clearTimeout(t); resolve(); } });
+  const mock = spawn(process.execPath, [fileURLToPath(new URL('./mock-onebot.mjs', import.meta.url))], {
+    stdio: ['ignore', 'pipe', 'inherit'],
+    env: { ...process.env, MOCK_HTTP_PORT: '0', MOCK_WS_PORT: '0', MOCK_LOG: LOG }
+  });
+  process.on('exit', () => mock.kill());
+  const [, httpPort, wsPort] = await new Promise((resolve, reject) => {
+    const finish = (callback, value) => { clearTimeout(timer); callback(value); };
+    const timer = setTimeout(() => reject(new Error('mock 启动超时')), 8000);
+    mock.once('error', (error) => finish(reject, error));
+    mock.stdout.on('data', (chunk) => {
+      const match = String(chunk).match(/ready http=(\d+) ws=(\d+)/);
+      if (match) finish(resolve, match);
+    });
   });
 
   const client = new OneBotClient({
-    wsUrl: 'ws://127.0.0.1:3011',
-    httpUrl: 'http://127.0.0.1:3010',
+    wsUrl: `ws://127.0.0.1:${wsPort}`,
+    httpUrl: `http://127.0.0.1:${httpPort}`,
     accessToken: '', httpToken: '',
     onEvent: () => {}
   });
@@ -123,7 +137,7 @@ async function main() {
   lines.push('# 换实现兼容性实测（OneBot v11）');
   lines.push('');
   lines.push(`- 时间：${new Date().toISOString()}`);
-  lines.push(`- 方式：qq-agent 的 OneBotClient 打本机假服务（HTTP 3010 / WS 3011），只验我们这一侧的 payload，不登录线上 QQ`);
+  lines.push(`- 方式：qq-agent 的 OneBotClient 打本机假服务（HTTP / WS 使用临时端口），只验我们这一侧的 payload，不登录线上 QQ`);
   lines.push(`- 结果：**${ok}/${results.length} 通过**`);
   lines.push('');
   lines.push('| 用例 | 结果 | 说明 |');
@@ -137,9 +151,8 @@ async function main() {
   lines.push('');
   lines.push('换实现操作：① 起目标实现（Lagrange.OneBot：配置 `Implementations` 里 HTTP + 正向 WS，令牌填一个）；② 面板「设置 → OneBot」改 `WebSocket 地址`/`HTTP 地址`/令牌；③ 重启 qqbot；④ `curl 127.0.0.1:3000/get_login_info` 看是否换成了新账号。');
   const md = lines.join('\n');
-  fs.writeFileSync('/opt/qq-agent/tools/compat-report.md', md);
   console.log(md);
-  console.log('\n请求流水：', LOG);
+  if (ok !== results.length) process.exitCode = 1;
 }
 
 main().catch((e) => {

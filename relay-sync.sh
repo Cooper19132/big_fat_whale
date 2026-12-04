@@ -24,6 +24,11 @@ NOTIFY=/home/admin/scripts/notify.sh
 ts() { date '+%F %T'; }
 log() { echo "$(ts) $REPO $*" >> "$LOG"; }
 
+if [ -f "$BASE/.paused-$REPO" ]; then
+  log "已暂停同步"
+  exit 0
+fi
+
 [ -d "$BARE" ] || { log "跳过：没有 $BARE"; exit 0; }
 [ -s "$TOK_FILE" ] || { log "失败：token 文件缺失或为空"; exit 1; }
 TOK=$(tr -d '\r\n' < "$TOK_FILE")

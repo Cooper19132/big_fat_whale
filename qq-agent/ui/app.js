@@ -25,12 +25,12 @@ const state = {
 
 // ── 工具函数 ──
 async function api(path, options = {}) {
-  const res = await fetch(path, {
+  const res = await fetch('.' + path, {
     headers: { 'content-type': 'application/json' },
     ...options
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  if (!res.ok) throw Object.assign(new Error(data.error || `HTTP ${res.status}`), { status: res.status });
   return data;
 }
 
@@ -78,7 +78,6 @@ function hideLoading() {
 }
 
 async function pollUntilReady() {
-  const startedAt = Date.now();
   try {
     const status = await api('/api/status');
     if (!status.onebot?.connected) setLoadingStatus('SnowLuma 已就绪，正在连接 OneBot…');
@@ -86,12 +85,40 @@ async function pollUntilReady() {
     // 服务已可达，无需等到 OneBot 完全连上即可进入控制台（体检卡会继续提示）
     return true;
   } catch (e) {
-    if (Date.now() - startedAt > 45000) {
-      setLoadingStatus('启动超时。请确认项目内 snowluma 文件夹完整，或到设置页手动启动 SnowLuma。');
-      return false;
+    if (e.status === 401) {
+      await promptConsoleLogin();
+      return pollUntilReady();
     }
     return false;
   }
+}
+
+function promptConsoleLogin() {
+  const form = $('#console-login');
+  const input = $('#console-token');
+  const error = $('#console-login-error');
+  form.hidden = false;
+  setLoadingStatus('请登录后使用控制台');
+  input.focus();
+  return new Promise((resolve) => {
+    form.onsubmit = async (event) => {
+      event.preventDefault();
+      const button = form.querySelector('button');
+      button.disabled = true;
+      error.textContent = '';
+      try {
+        await api('/api/auth', { method: 'POST', body: JSON.stringify({ token: input.value }) });
+        input.value = '';
+        form.hidden = true;
+        form.onsubmit = null;
+        resolve();
+      } catch (e) {
+        error.textContent = e.message;
+      } finally {
+        button.disabled = false;
+      }
+    };
+  });
 }
 
 async function bootLoop() {
@@ -245,7 +272,7 @@ $('#pause-btn').addEventListener('click', async () => {
 
 // ── SSE ──
 function connectSSE() {
-  const es = new EventSource('/api/events');
+  const es = new EventSource('./api/events');
   es.addEventListener('session-start', () => { loadSessions(); refreshStatus(); });
   es.addEventListener('session-update', (ev) => {
     const id = JSON.parse(ev.data).sessionId;
@@ -717,10 +744,10 @@ async function renderAccountsPanel() {
   let d;
   try {
     const r = await api('/api/accounts/overview');
-    if (!r.ok) { box.innerHTML = '<div class="muted" style="font-size:12px">账号总览不可用：' + (r.error || '') + '</div>'; return; }
+    if (!r.ok) { box.textContent = '账号总览不可用：' + (r.error || ''); return; }
     d = r.data;
   } catch (e) {
-    box.innerHTML = '<div class="muted" style="font-size:12px">账号总览读取失败：' + e.message + '</div>';
+    box.textContent = '账号总览读取失败：' + e.message;
     return;
   }
 
@@ -729,7 +756,7 @@ async function renderAccountsPanel() {
       <span class="sl-acct-pill ${i.online ? 'on' : 'off'}">${i.online ? '在线' : '离线'}</span>
       <span class="sl-acct-label">${esc(i.label)}</span>
       <span class="sl-acct-uin">${i.online ? esc(i.uin + (i.nick ? '　' + i.nick : '')) : '—'}</span>
-      <span class="muted" style="font-size:11px">${i.oneBotPort ? ':' + i.oneBotPort : ''}</span>
+      <span class="muted" style="font-size:11px">${i.oneBotPort ? ':' + esc(i.oneBotPort) : ''}</span>
     </div>`).join('');
 
   const cached = (d.quickList || []).length
@@ -993,12 +1020,12 @@ async function renderSnowlumaQr(connectedHint, selfHint) {
     const img = box.querySelector('.sl-qr-img');
     if (!img) {
       box.innerHTML = '<div class="sl-qr-title">扫码登录 QQ</div>'
-        + '<img class="sl-qr-img" src="/api/snowluma/qr.png?t=' + Date.now() + '" alt="登录二维码">'
+        + '<img class="sl-qr-img" src="./api/snowluma/qr.png?t=' + Date.now() + '" alt="登录二维码">'
         + '<div class="sl-qr-hint" id="sl-qr-hint"></div>';
       SL.qrAt = r.qrAt;
     } else if (r.qrAt && r.qrAt !== SL.qrAt) {
       SL.qrAt = r.qrAt;                    // 仅在 NapCat 换码时换图，避免闪烁
-      img.src = '/api/snowluma/qr.png?t=' + Date.now();
+      img.src = './api/snowluma/qr.png?t=' + Date.now();
     }
     setText('sl-qr-hint', hint);
     startSnowlumaQrTimer();
@@ -1384,8 +1411,7 @@ function applyProviderPick(value, { silent = false } = {}) {
   } else {
     notes.push('⚠ 该提供商地址未知，请手动填 Base URL');
   }
-  if (p.hasKey && p.apiKey) {
-    $('#cfg-apikey').value = p.apiKey;
+  if (p.hasKey) {
     notes.push(`密钥已填充（${p.apiKeyFrom === 'manual' ? '手动保存' : `来自环境变量 ${p.apiKeyFrom}`}）`);
   } else {
     notes.push('⚠ 该提供商没有可用密钥，请手动粘贴 API Key');
@@ -1475,7 +1501,7 @@ function renderApiSection(c) {
           <input type="text" id="cfg-baseurl" readonly value="${esc(c.api.baseUrl)}" style="flex:1" />
           <button class="btn btn-small" id="fetch-current-models-btn">获取列表</button>
         </div></div>
-      <div class="field"><label>当前 API Key</label><input type="text" id="cfg-apikey" value="${esc(c.api.apiKey)}" /></div>
+      <div class="field"><label>当前 API Key</label><input type="password" id="cfg-apikey" placeholder="${c.api.hasKey ? '已保存，输入新值可替换' : '输入 API Key'}" /></div>
     </div>
     <div class="field-row">
       <div class="field"><label>温度</label><input type="number" id="cfg-temperature" step="0.1" min="0" max="2" value="${esc(c.api.temperature)}" /></div>
@@ -1703,15 +1729,12 @@ async function saveSearchKeys() {
   const out = $('#search-key-result');
   if (!box) return;
   const inputs = [...box.querySelectorAll('.search-key-input')];
-  const keys = inputs.map((el) => el.value.trim()).filter(Boolean);
-  // 只提交新填的（含 **** 的是遮影值，不提交）
+  const keys = inputs.map((el) => el.value.trim());
   try {
-    const r = await fetch('/api/search-keys', {
+    const j = await api('/api/search-keys', {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ keys })
+      body: JSON.stringify({ keys, editByPosition: true })
     });
-    const j = await r.json();
     if (j.ok) {
       if (out) out.textContent = '已保存 ' + j.saved + ' 个 Key';
       await loadSearchKeys();
@@ -1801,8 +1824,8 @@ function renderOnebotSection(c) {
     <div class="field-row">
       <div class="field"><label>WebSocket 地址（收消息）</label><input type="text" id="cfg-wsurl" value="${esc(c.snowluma.wsUrl)}" /></div>
       <div class="field"><label>HTTP 地址（发消息）</label><input type="text" id="cfg-httpurl" value="${esc(c.snowluma.httpUrl)}" /></div>
-      <div class="field"><label>WebSocket 令牌</label><input type="password" id="cfg-obtoken" value="${esc(c.snowluma.accessToken || '')}" /></div>
-      <div class="field"><label>HTTP 令牌（与 WS 不同时填；SnowLuma 默认分开）</label><input type="password" id="cfg-obhttptoken" value="${esc(c.snowluma.httpAccessToken || '')}" /></div>
+      <div class="field"><label>WebSocket 令牌</label><input type="password" id="cfg-obtoken" placeholder="${c.snowluma.hasAccessToken ? '已保存，输入新值可替换' : ''}" /></div>
+      <div class="field"><label>HTTP 令牌（与 WS 不同时填；SnowLuma 默认分开）</label><input type="password" id="cfg-obhttptoken" placeholder="${c.snowluma.hasHttpAccessToken ? '已保存，输入新值可替换' : ''}" /></div>
     </div>
     <div class="hint">改完 OneBot 地址需要重启应用生效；模型/人设/白名单即时生效。</div>`;
 }
@@ -1853,7 +1876,7 @@ function bindSettingsEvents(c) {
       const model = $('#cfg-model')?.value.trim() || '';
       const r = await api('/api/providers/test-chat', {
         method: 'POST',
-        body: JSON.stringify({ baseUrl, apiKey, model })
+        body: JSON.stringify({ baseUrl, apiKey: apiKey || undefined, model })
       });
       const res = r.result || {};
       if (out) out.textContent = res.ok
@@ -1876,7 +1899,7 @@ function bindSettingsEvents(c) {
     try {
       const r = await api('/api/providers/fetch-models', {
         method: 'POST',
-        body: JSON.stringify({ baseUrl: base, apiKey: key })
+        body: JSON.stringify({ baseUrl: base, apiKey: key || undefined })
       });
       openModelAddModal(base, key, r.models || []);
       btn.textContent = '获取列表';
@@ -2266,9 +2289,9 @@ function openModelPicker() {
         const pid = el.dataset.pid;
         const model = el.dataset.model;
         try {
-          await api('/api/config', {
+          await api('/api/providers/select', {
             method: 'POST',
-            body: JSON.stringify({ api: { provider: pid, model, baseUrl: p.baseURL, apiKey: p.apiKey || '' } })
+            body: JSON.stringify({ providerId: pid, model })
           });
           closeModelModal(overlay);
           loadSettings();
@@ -2454,11 +2477,12 @@ async function saveConfig({ quiet = false } = {}) {
   if (sec === 'api') {
     patch.api = {
       vision: chk('#cfg-vision', c.api.vision !== false),
-      temperature: Number(val('#cfg-temperature', c.api.temperature)) || 0.8,
+      temperature: Number(val('#cfg-temperature', c.api.temperature)),
       maxRounds: Number(val('#cfg-maxrounds', c.api.maxRounds)) || 12
     };
+    const apiKey = val('#cfg-apikey').trim();
+    if (apiKey) patch.api.apiKey = apiKey;
     patch.webSearch = {
-      ...c.webSearch,
       enabled: chk('#cfg-websearch', c.webSearch?.enabled !== false),
       provider: val('#cfg-searchprovider', c.webSearch?.provider || 'auto'),
       searchUrl: val('#cfg-searchurl', c.webSearch?.searchUrl || 'https://cn.bing.com/search').trim() || 'https://cn.bing.com/search'
@@ -2480,7 +2504,6 @@ async function saveConfig({ quiet = false } = {}) {
       groups: parseList(val('#cfg-allowgroups', (c.allow?.groups || []).join(','))),
       private: parseList(val('#cfg-allowprivate', (c.allow?.private || []).join(',')))
     };
-    patch.deny = { groups: [], private: [] };
     patch.allowAllWhenEmpty = false;
   }
 
@@ -2522,8 +2545,8 @@ async function saveConfig({ quiet = false } = {}) {
       autoLaunch: chk('#cfg-snowlumalaunch', !!c.snowluma?.autoLaunch),
       wsUrl: val('#cfg-wsurl', c.snowluma?.wsUrl || '').trim(),
       httpUrl: val('#cfg-httpurl', c.snowluma?.httpUrl || '').trim(),
-      accessToken: val('#cfg-obtoken', c.snowluma?.accessToken || '').trim(),
-      httpAccessToken: val('#cfg-obhttptoken', c.snowluma?.httpAccessToken || '').trim()
+      accessToken: val('#cfg-obtoken').trim() || undefined,
+      httpAccessToken: val('#cfg-obhttptoken').trim() || undefined
     };
   }
 

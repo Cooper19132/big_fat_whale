@@ -21,10 +21,10 @@
 2. 每次有新消息（或主动机会），**新开一个独立会话**，提示词 = 静态系统提示（人设/规则/策略，无历史）+ 用户消息：
    - 【当前时间】【会话标识】【角色设定】【此刻状态】
    - 【过去状态】（来自 JSON 存档的最近一段聊天记录，含自己的发言与时间）
-   - 【本次唤醒】（本次触发的新消息，开始处理时全部自动标为已读）
+   - 【本次唤醒】（最近一批触发消息，运行完成后记为已读）
    - 【参与度参考】【记忆】【可用表情包】【引导说明】
 3. 会话结束即弃置，**LLM 层面零历史**；需要长期记住的东西走记忆工具（跨运行持久）。
-4. 处理期间新来的消息只写 JSON（未读）；本次结束后发现未读 → 自动再开新会话处理 → 直到清空。确保每一条发言都被看到，又不会并发开一堆会话。
+4. 处理期间新来的消息只写 JSON（未读）；本次结束后发现未读 → 自动再开新会话处理 → 直到清空。每次最多处理配置允许的触发条数，较早积压保留在历史中。同一会话串行运行。
 5. 原版的 5 分钟"沉睡前观察"、唤醒配置、等待工具全部移除——事件驱动天然替代了它们：想等后续就安静结束，新消息来了自然会再被叫起。
 
 一次处理的成本 ≈ 系统提示 + 存档摘要，是**恒定小份**，不再随历史膨胀。
@@ -43,16 +43,19 @@ NapCat 装好后，在设置页把 OneBot 的 WS/HTTP 地址填对（默认 `ws:
 ### 三步跑起来
 
 ```bash
-npm install        # 安装依赖（electron 仅桌面端需要）
-npm run server     # headless：浏览器打开 http://127.0.0.1:3210
-# 或
-npm start          # Electron 桌面端
+npm ci --omit=dev  # 服务端需要 Node.js 20.3 或更新版本
+npm run server     # 浏览器打开 http://127.0.0.1:3210
+# 桌面端使用 Node.js 22.12 或更新版本
+npm ci
+npm start
 ```
 
 1. 首次启动会自动带到设置页，照着顶部**体检卡**走：
    填 API → 点"测试一下"看绿灯 → 点"选择群"从 QQ 账号直接勾选白名单 → 选模型。
 2. 到"存档"页给目标群**手动发一条测试消息**验证链路。
 3. 然后等群友说话就行。
+
+控制台绑定本机回环地址。配置 server.token 后，浏览器打开控制台时会提示登录。通过反向代理访问时，在 server.allowedHosts 中加入控制台域名并配置令牌。现有服务端配置、消息存档与定时任务仍使用原来的数据目录。
 
 ## 傻瓜式设计
 
@@ -72,6 +75,12 @@ npm start          # Electron 桌面端
 - **存档**：每个群/好友的 JSON 消息库，含未读标记；可手动"唤醒一次处理"或"全部标为已读"。
 - **设置**：模型/单价（成本展示用）、人设（角色设定 + 参与度）、白名单、节奏（防抖/批次间隔/并发）、发送保护（间隔/限频）、主动开话题、表情包开关、OneBot 地址。
 
+## 小鲸鱼人设 v4
+
+在独立测试配置中同时设置 `prompt.engine` 为 `gemini`、`prompt.geminiRevision` 为 `v4`，即可载入 [系统提示词](prompts/gemini-v4/system-prompt.txt) 和 [默认小鲸鱼人设](prompts/gemini-v4/persona-合并版.md)。已绑定人设的会话继续使用自己的角色正文。切回旧版时删除 `prompt.geminiRevision`。需要两份 v4 文件齐备才会启用。
+
+用 `node --test test/gemini-persona.test.mjs` 验证提示词装配、旧配置兼容和发送口示例。
+
 ## 工具集（会话内自动限定，无令牌）
 
 发送工具绑定当前会话（模型无法发到别处，安全性优于令牌机制）：
@@ -80,14 +89,15 @@ npm start          # Electron 桌面端
 - **表情包**：`list_stickers`、`get_sticker_image`、`sticker_note`、`collect_sticker`
 - **上下文**：`get_recent_messages`、`get_active_members`、`get_message_detail`
 - **图片输入（视觉模型）**：`get_message_images` —— 下载消息里的图片并以 `image_url`（data URL）注入模型。兼容性处理：tool 消息只带文本，图片以紧跟的 user 消息补发（兼容所有 OpenAI 兼容端点）。模型不支持图片时在设置里关掉"视觉"，工具自动移除。
-- **联网搜索**：`web_search`（Bing 中文，无需 API key）+ `web_fetch`（抓网页正文，完整 SSRF 防护：DNS 校验、IP 固定防 rebinding、手动跟重定向、限量读取）
+- **联网搜索**：`web_search`（Bing 中文，无需 API key）+ `web_fetch`（抓网页正文，逐跳校验地址并限制读取大小。依赖 JavaScript 渲染的页面会返回摘要和提示）
 - **记忆**：`memory_append/query/remove`、`report_feedback`、`finish`
 
 ## 测试（不碰真实 QQ / 真实模型）
 
 ```bash
-npm run test          # 20 项端到端审计：mock OneBot（WS+HTTP）+ mock LLM 全流程
-npm run test:prompt   # 提示词组装单测
+npm test             # 回归测试、提示词检查及模拟 OneBot/模型服务的端到端测试
+npm run test:compat  # 使用临时端口验证 OneBot v11 请求
+python3 ../tools/test-ops.py  # Linux 运维脚本的本地模拟测试
 ```
 
 覆盖：零历史性质、drain 循环、白名单、引用解析、CQ 转义、记忆持久、表情包 SSRF 拦截、发送限频、暂停/恢复、私聊、拍一拍、联网搜索回传、web_fetch 拒内网、图片输入链路（tool 文本 + user image_url 补发）、vision 开关、HTTP API。真实 Bing 搜索已单独冒烟验证。

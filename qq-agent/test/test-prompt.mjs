@@ -1,9 +1,16 @@
 // 提示词组装的单元自测：验证"零历史"成本模型的关键性质。
 import assert from 'node:assert';
-import { ChatStore } from '../src/store.js';
-import { MemoryStore } from '../src/memory.js';
-import { buildSystemPrompt, buildUserPrompt, buildPastState } from '../src/prompt.js';
-import { setRuntimeConfig, DEFAULT_CONFIG } from '../src/config.js';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-agent-prompt-test-'));
+process.env.QQ_AGENT_DATA_DIR = temp;
+process.on('exit', () => fs.rmSync(temp, { recursive: true, force: true }));
+const { ChatStore } = await import('../src/store.js');
+const { MemoryStore } = await import('../src/memory.js');
+const { buildSystemPrompt, buildUserPrompt, buildPastState } = await import('../src/prompt.js');
+const { setRuntimeConfig, DEFAULT_CONFIG } = await import('../src/config.js');
 
 // 注入测试配置
 const cfg = structuredClone(DEFAULT_CONFIG);
@@ -46,7 +53,7 @@ function makeStore() {
 
 // ── 1. 系统提示包含全部行为模块，且不包含已移除的沉睡/唤醒机制 ──
 const sys = buildSystemPrompt();
-for (const keyword of ['安全规则', '工作方式', '反 AI 味', '保持主体性', '该说/不该说', '群聊不是客服队列', '像真人一样', '引用与点名', '记忆', '表情包策略', '发送与汇报禁令']) {
+for (const keyword of ['执行规范', '工作方式', '反 AI 味', '保持主体性', '该说/不该说', '群聊不是客服队列', '像真人一样', '引用与点名', '记忆', '表情包策略', '发送与汇报禁令']) {
   assert.ok(sys.includes(keyword), `系统提示缺少模块：${keyword}`);
 }
 for (const banned of ['沉睡前观察', 'qq_wait_for_messages', 'qq_set_wake_config', 'qq_mark_read', '[SILENT]', '会话令牌']) {
@@ -123,3 +130,18 @@ for (const banned of ['[SILENT]', 'mcp__snowluma', 'qq_set_wake_config', 'qq_mar
 }
 
 console.log('✓ 提示词自测全部通过');
+
+const { buildTriggerBlock } = await import('../src/prompt.js');
+const lines = buildTriggerBlock([
+  { mid: 901, senderName: '同名', senderId: '111', mentionIds: ['222'], text: '@同名 看一下', ts: Date.now() },
+  { mid: 902, senderName: '同名', senderId: '222', mentionIds: ['888'], text: '@测试机 再问一句', ts: Date.now() },
+  { mid: 903, senderName: '同名', senderId: '111', mentionIds: [], text: '可以',
+    reply: { mid: '902', sender: '同名', senderId: '222', text: '原话' }, ts: Date.now() },
+  { mid: 904, senderName: '群友', senderId: '333', text: '@同名 普通旧记录', ts: Date.now() }
+], { kind: 'group', selfId: '888', selfNickname: '测试机' }).split('\n');
+assert.match(lines[0], /同名〔QQ 111〕/u);
+assert.match(lines[0], /@QQ 222/u);
+assert.doesNotMatch(lines[0], /@我/u);
+assert.match(lines[1], /@我/u);
+assert.match(lines[2], /引用 #902 同名〔QQ 222〕/u);
+assert.doesNotMatch(lines[3], /@我/u);

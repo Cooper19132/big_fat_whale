@@ -12,7 +12,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { DATA_DIR, getConfig } from './config.js';
+import { DATA_DIR } from './config.js';
 
 const FILE = path.join(DATA_DIR, 'scheduled-tasks.json');
 
@@ -33,12 +33,10 @@ function load() {
 }
 
 function save(tasks) {
-  try {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    const tmp = FILE + '.' + process.pid + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify({ tasks, updatedAt: Date.now() }, null, 1), 'utf8');
-    fs.renameSync(tmp, FILE);
-  } catch { /* 落盘失败不影响内存态 */ }
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  const tmp = FILE + '.' + process.pid + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify({ tasks, updatedAt: Date.now() }, null, 1), 'utf8');
+  fs.renameSync(tmp, FILE);
 }
 
 let tasks = load();
@@ -58,6 +56,7 @@ export function listTasks() { reload(); return tasks.slice(); }
 
 /** 新增任务。at 必须是毫秒时间戳；repeat: 'none' | 'daily' | 'weekly' */
 export function addTask({ chatKey, text, at, repeat = 'none', kind = 'reminder', meta = {} }) {
+  reload();
   // repeat 支持：none | daily | weekly | interval（配合 meta.everyMinutes 与 meta.hours）
   const t = {
     id: 'task_' + crypto.randomBytes(4).toString('hex'),
@@ -78,6 +77,7 @@ export function addTask({ chatKey, text, at, repeat = 'none', kind = 'reminder',
 }
 
 export function removeTask(id) {
+  reload();
   const before = tasks.length;
   tasks = tasks.filter((t) => t.id !== id);
   save(tasks);
@@ -85,6 +85,7 @@ export function removeTask(id) {
 }
 
 export function clearTasks(chatKey = null) {
+  reload();
   const before = tasks.length;
   tasks = chatKey ? tasks.filter((t) => t.chatKey !== chatKey) : [];
   save(tasks);
@@ -134,26 +135,28 @@ function nextOccurrence(t, now) {
   return 0;
 }
 
-/** 取出所有"到点该触发"的任务，并推进/清理它们。 */
+/** 只读取到期任务，确认处理后才推进或关闭。 */
 export function dueTasks(now = Date.now()) {
-  const due = [];
-  let changed = false;
-  for (const t of tasks) {
-    if (!t.enabled) continue;
-    if (t.at > now) continue;
-    due.push({ ...t });
-    t.firedCount = (t.firedCount || 0) + 1;
-    t.lastFiredAt = now;
-    if (t.repeat === 'none') {
-      t.enabled = false;          // 一次性任务触发后失效
-    } else {
-      const next = nextOccurrence(t, now);
-      if (next) t.at = next; else t.enabled = false;
-    }
-    changed = true;
+  return reload().filter((task) => task.enabled && task.at <= now && !(task.retryAt > now));
+}
+
+function settleTask(occurrence, now, delivered) {
+  const task = reload().find((entry) => entry.id === occurrence.id && entry.at === occurrence.at && entry.enabled);
+  if (!task) return;
+  if (delivered) {
+    task.firedCount = (task.firedCount || 0) + 1;
+    task.lastFiredAt = now;
+    const next = nextOccurrence(task, now);
+    if (next) task.at = next;
+    else task.enabled = false;
+    delete task.retryAt;
+    delete task.failedAttempts;
+  } else {
+    task.failedAttempts = (task.failedAttempts || 0) + 1;
+    const delay = Math.min(15 * 60000, 30000 * 2 ** Math.min(5, task.failedAttempts - 1));
+    task.retryAt = now + delay;
   }
-  if (changed) save(tasks);
-  return due;
+  save(tasks);
 }
 
 /** 人类可读的时间描述 */
@@ -185,6 +188,7 @@ export class ScheduledTaskRunner {
     this.orchestrator = orchestrator;
     this.log = log;
     this.timer = null;
+    this.checking = false;
   }
 
   start() {
@@ -203,30 +207,35 @@ export class ScheduledTaskRunner {
   }
 
   /** 运维/测试：立刻跑一次检查 */
-  async tickNow() { return this.#check(); }
+  async tickNow(now = Date.now()) { return this.#check(now); }
 
-  async #check() {
-    reload();   // 每次检查都以磁盘为准（外部写入/重启恢复都能看到）
-    if (!this.orchestrator) return;
-    const due = dueTasks();
-    for (const t of due) {
-      try {
-        this.log('[定时任务] 触发：' + t.id + ' → ' + t.chatKey + ' | ' + String(t.text).slice(0, 50));
-        await this.orchestrator.wake(t.chatKey, {
-          proactive: true,
-          pushTask: {
-            // self-watch 需要「允许调工具」，不能按 reminder 的规矩禁工具
-            kind: t.kind === 'self-watch' ? 'self-watch' : 'reminder',
-            id: t.id,
-            text: t.text,
-            repeat: t.repeat,
-            firedAt: new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }),
-            firedCount: t.firedCount
-          }
-        });
-      } catch (e) {
-        this.log('[定时任务] 触发失败 ' + t.id + ':', e?.message || e);
+  async #check(now = Date.now()) {
+    if (!this.orchestrator || this.checking) return;
+    this.checking = true;
+    try {
+      for (const task of dueTasks(now)) {
+        let delivered = false;
+        try {
+          const result = await this.orchestrator.wake(task.chatKey, {
+            proactive: true,
+            pushTask: {
+              kind: task.kind === 'self-watch' ? 'self-watch' : 'reminder',
+              id: task.id,
+              text: task.text,
+              repeat: task.repeat,
+              firedAt: new Date(now).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }),
+              firedCount: (task.firedCount || 0) + 1
+            }
+          });
+          delivered = result?.sent > 0 || (task.kind === 'self-watch' && result?.status === 'noreply');
+          if (!delivered) this.log('[定时任务] 等待重试 ' + task.id + ':', result?.status || 'no-result');
+        } catch (error) {
+          this.log('[定时任务] 触发失败 ' + task.id + ':', error?.message || error);
+        }
+        settleTask(task, Math.max(now, Date.now()), delivered);
       }
+    } finally {
+      this.checking = false;
     }
   }
 }

@@ -29,11 +29,6 @@ function stripImages(messages) {
   });
 }
 
-function badImage(messages) {
-  return messages.some((m) => Array.isArray(m?.content)
-    && m.content.some((p) => p && p.type === 'image_url' && !IMG_PART_MIME.test(p?.image_url?.url || '')));
-}
-
 export async function chatCompletion({ messages, tools = null, toolChoice = 'auto', temperature = null, signal = null }) {
   const cfg = getConfig().api;
   const body = {
@@ -48,66 +43,63 @@ export async function chatCompletion({ messages, tools = null, toolChoice = 'aut
   const temp = temperature === null ? (cfg.temperature ?? 0.8) : temperature;
   if (temp !== null && temp !== undefined && Number.isFinite(Number(temp))) body.temperature = Number(temp);
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(new Error('请求超时')), Math.max(5000, Number(cfg.timeoutMs) || 180000));
-  if (signal) {
-    if (signal.aborted) controller.abort(signal.reason ?? new Error('aborted'));
-    else signal.addEventListener('abort', () => controller.abort(signal.reason ?? new Error('aborted')), { once: true });
-  }
+  const timeoutMs = Math.max(5000, Number(cfg.timeoutMs) || 180000);
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  const endpoint = joinUrl(cfg.baseUrl, '/chat/completions');
 
-  let res;
-  try {
-    res = await fetch(joinUrl(cfg.baseUrl, '/chat/completions'), {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', ...authHeaders(cfg.apiKey) },
-      body: JSON.stringify(body),
-      signal: controller.signal
-    });
-  } catch (error) {
-    clearTimeout(timer);
-    if (error?.name === 'AbortError') throw new Error(`模型请求超时（${cfg.timeoutMs}ms）`);
-    throw new Error(`模型请求失败：${error?.cause?.message ?? error?.message ?? error}`);
-  }
-  clearTimeout(timer);
-
-  if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    // 图片格式不认时整个回合都会被 400 打掉，比"这轮少一张图"糟得多：
-    // 剥掉图片重试一次，同时在返回里标 droppedImages，让上层记一笔。
-    const imgTrouble = res.status === 400 && /unsupported image|invalid image|image format/i.test(text)
-      && messages.some((m) => Array.isArray(m?.content) && m.content.some((p) => p && p.type === 'image_url'));
-    if (imgTrouble) {
-      const body2 = { ...body, messages: stripImages(messages) };
-      const r2 = await fetch(joinUrl(cfg.baseUrl, '/chat/completions'), {
+  async function request(payload) {
+    requestSignal.throwIfAborted();
+    try {
+      return await fetch(endpoint, {
         method: 'POST',
         headers: { 'content-type': 'application/json', ...authHeaders(cfg.apiKey) },
-        body: JSON.stringify(body2)
-      }).catch(() => null);
-      if (r2 && r2.ok) {
-        const d2 = await r2.json().catch(() => null);
-        const c2 = d2?.choices?.[0];
-        if (c2) {
-          return {
-            message: c2.message ?? null,
-            usage: d2?.usage ?? null,
-            raw: d2,
-            droppedImages: true
-          };
-        }
-      }
+        body: JSON.stringify(payload),
+        signal: requestSignal
+      });
+    } catch (error) {
+      requestSignal.throwIfAborted();
+      throw new Error(`模型请求失败：${error?.cause?.message ?? error?.message ?? error}`, { cause: error });
     }
-    throw new Error(`模型 API HTTP ${res.status}：${text.slice(0, 500)}`);
   }
-  const data = await res.json().catch(() => { throw new Error('模型 API 返回了无法解析的 JSON'); });
-  const choice = data?.choices?.[0];
-  if (!choice) throw new Error(`模型 API 响应缺少 choices：${JSON.stringify(data).slice(0, 300)}`);
-  return {
-    message: choice.message ?? {},
-    finishReason: choice.finish_reason ?? null,
-    usage: data.usage ?? null,
-    model: data.model ?? cfg.model,
-    raw: data
-  };
+
+  async function readResponse(res, droppedImages = false) {
+    const data = await res.json().catch((error) => {
+      requestSignal.throwIfAborted();
+      throw new Error('模型 API 返回了无法解析的 JSON', { cause: error });
+    });
+    requestSignal.throwIfAborted();
+    const choice = data?.choices?.[0];
+    if (!choice) throw new Error(`模型 API 响应缺少 choices：${JSON.stringify(data).slice(0, 300)}`);
+    return {
+      message: choice.message ?? {},
+      finishReason: choice.finish_reason ?? null,
+      usage: data.usage ?? null,
+      model: data.model ?? cfg.model,
+      raw: data,
+      ...(droppedImages ? { droppedImages: true } : {})
+    };
+  }
+
+  try {
+    const res = await request(body);
+    if (res.ok) return await readResponse(res);
+    const errorText = await res.text();
+    const imgTrouble = res.status === 400
+      && /unsupported image|invalid image|image format/i.test(errorText)
+      && messages.some(hasImagePart);
+    if (imgTrouble) {
+      const retry = await request({ ...body, messages: stripImages(messages) });
+      if (retry.ok) return await readResponse(retry, true);
+      await retry.body?.cancel();
+    }
+    throw new Error(`模型 API HTTP ${res.status}：${errorText.slice(0, 500)}`);
+  } catch (error) {
+    if (timeout.aborted && requestSignal.reason === timeout.reason) {
+      throw new Error(`模型请求超时（${timeoutMs}ms）`, { cause: error });
+    }
+    throw error;
+  }
 }
 
 /** 获取模型列表（GET /models）。返回 [{ id }]；失败抛错。 */

@@ -22,9 +22,10 @@ DeepSeek 只开放 /user/balance（没有用量历史接口），所以用**余�
 """
 import json
 import os
-import sys
 import time
+import tempfile
 import urllib.request
+from urllib.parse import urlsplit
 
 DATA = '/opt/qq-agent/data'
 OUT = os.path.join(DATA, 'billing.json')
@@ -36,25 +37,42 @@ def load_cfg():
         return json.load(f)
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def balance_cny(api_key):
     req = urllib.request.Request(
         'https://api.deepseek.com/user/balance',
         headers={'Authorization': f'Bearer {api_key}', 'Accept': 'application/json'}
     )
-    with urllib.request.urlopen(req, timeout=20) as r:
+    with urllib.request.build_opener(NoRedirect()).open(req, timeout=20) as r:
         d = json.loads(r.read().decode('utf-8'))
     for b in d.get('balance_infos') or []:
         if str(b.get('currency', '')).upper() == 'CNY':
             return float(b.get('total_balance') or 0)
-    infos = d.get('balance_infos') or []
-    return float(infos[0].get('total_balance') or 0) if infos else None
+    return None
+
+
+def billing_key(config, environ=os.environ):
+    explicit = environ.get('DEEPSEEK_BILLING_KEY', '').strip()
+    if explicit:
+        return explicit
+    api = config.get('api') or {}
+    try:
+        base = urlsplit(str(api.get('baseUrl') or ''))
+        official = (base.scheme == 'https' and base.hostname == 'api.deepseek.com'
+                    and base.port in (None, 443) and base.username is None)
+    except ValueError:
+        return ''
+    return str(api.get('apiKey') or '').strip() if official else ''
 
 
 def main():
-    cfg = load_cfg()
-    key = str((cfg.get('api') or {}).get('apiKey') or '').strip()
+    key = billing_key(load_cfg())
     if not key:
-        print('没有 apiKey，退出')
+        print('未配置 DeepSeek 余额查询凭据，退出')
         return
 
     today = time.strftime('%Y-%m-%d')
@@ -84,7 +102,7 @@ def main():
             'sampledAt': now_ms, 'samples': []
         }
     else:
-        prev = float(state.get('balance') or bal)
+        prev = float(state.get('balance', bal))
         # 余额上涨超过 0.01 → 视为充值
         if bal - prev > 0.01:
             top = round(bal - prev, 2)
@@ -93,7 +111,7 @@ def main():
         state['balance'] = bal
         state['sampledAt'] = now_ms
 
-    first = float(state.get('firstBalance') or bal)
+    first = float(state.get('firstBalance', bal))
     topups = float(state.get('topUps') or 0)
     state['spent'] = round(max(0.0, first - bal) + 0.0, 2)   # firstBalance 已含充值补偿
     # 采样明细（保留最近 200 条）
@@ -101,10 +119,9 @@ def main():
     samples.append({'at': now_ms, 'balance': bal})
     state['samples'] = samples[-200:]
 
-    tmp = OUT + '.tmp'
-    with open(tmp, 'w', encoding='utf-8') as f:
+    with tempfile.NamedTemporaryFile(dir=os.path.dirname(OUT), mode='w', encoding='utf-8', delete=False) as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, OUT)
+    os.replace(f.name, OUT)
 
     with open(HIST, 'a', encoding='utf-8') as f:
         f.write(json.dumps({'at': now_ms, 'day': today, 'balance': bal,

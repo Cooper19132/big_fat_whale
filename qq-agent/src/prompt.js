@@ -24,6 +24,22 @@ import path from 'node:path';
 // qq-agent/prompts/gemini/ 下的文件（Gemini 版：system-prompt.txt + persona-合并版.md）。
 // 改法只在装配层，不动人设文件本身，随时可以切回 builtin。
 const GEMINI_DIR = new URL('../prompts/gemini/', import.meta.url);
+const GEMINI_V4_DIR = new URL('../prompts/gemini-v4/', import.meta.url);
+
+function readPromptFile(dir, name) {
+  try {
+    return fs.readFileSync(new URL(name, dir), 'utf8').trim();
+  } catch {
+    return '';
+  }
+}
+
+const geminiV4System = readPromptFile(GEMINI_V4_DIR, 'system-prompt.txt');
+const geminiV4Persona = readPromptFile(GEMINI_V4_DIR, 'persona-合并版.md');
+
+function useGeminiV4() {
+  return getConfig().prompt?.geminiRevision === 'v4' && Boolean(geminiV4System && geminiV4Persona);
+}
 
 export function promptEngine() {
   try {
@@ -34,11 +50,7 @@ export function promptEngine() {
 }
 
 export function readGeminiFile(name) {
-  try {
-    return fs.readFileSync(new URL(name, GEMINI_DIR), 'utf8').trim();
-  } catch {
-    return '';
-  }
+  return readPromptFile(GEMINI_DIR, name);
 }
 import { DATA_DIR } from './config.js';
 
@@ -333,6 +345,7 @@ export function buildSystemPrompt({ persona } = {}) {
   const cfg = persona ?? getConfig().persona;
   // prompt.engine === 'gemini' → 用 prompts/gemini/system-prompt.txt 整份替换（2026-11-18 主人指定按 Gemini 版执行）
   if (promptEngine() === 'gemini') {
+    if (useGeminiV4()) return geminiV4System;
     const external = readGeminiFile('system-prompt.txt');
     if (external) return external;
   }
@@ -389,20 +402,34 @@ function participationText(level) {
 
 // withId：是否带 "#消息id" 前缀。id 只在需要引用/看图的场景展示（触发批、带图消息），
 // 纯文本历史行不带，避免整屏数字噪音。
-function formatEntry(m, { withId = true } = {}) {
+function formatEntry(m, { withId = true, group = false, selfId = '' } = {}) {
   const tag = m.self ? '' : roleTag(m.senderId);
-  const who = m.self ? '我' : (tag + (m.senderName || m.senderId || '未知'));
-  const replyPrefix = m.reply?.text || m.reply?.sender ? `[引用 ${[m.reply?.sender, m.reply?.text].filter(Boolean).join('：')}]` : '';
+  const identity = group && !m.self && m.senderId && m.senderName ? `〔QQ ${m.senderId}〕` : '';
+  const who = m.self ? '我' : tag + (m.senderName || m.senderId || '未知') + identity;
   const hasMid = m.mid !== null && m.mid !== undefined && String(m.mid) !== '';
   const idPrefix = withId && hasMid ? `#${m.mid} ` : '';
-  return `[${formatShortTime(m.ts)}] ${idPrefix}${who}：${replyPrefix}${m.text}`;
+  const references = (m.mentionIds || []).map((id) => {
+    if (id === 'all') return '@全体成员';
+    return id === selfId ? '@我' : `@QQ ${id}`;
+  });
+  const reply = m.reply;
+  if (reply) {
+    const quotedAuthor = reply.senderId && reply.senderId === selfId ? '我'
+      : reply.senderId ? `${reply.sender || ''}〔QQ ${reply.senderId}〕` : reply.sender;
+    const target = [reply.mid ? `#${reply.mid}` : '', quotedAuthor].filter(Boolean).join(' ');
+    const detail = [target, reply.text].filter(Boolean).join('：').replace(/\s*\r?\n\s*/g, ' ');
+    if (detail) references.push(`引用 ${detail}`);
+  }
+  const direction = references.length ? `〔${references.join('；')}〕` : '';
+  const body = m.text.replace(/\r?\n/g, '\n  ');
+  return `[${formatShortTime(m.ts)}] ${idPrefix}${who}${direction}：${body}`;
 }
 
 /**
  * 组装"过去状态"文本：消息 JSON 的最近一段（带时间与已读语义）。
  * 预算控制：最多 pastStateLimit 条 / pastStateMaxChars 字符（超预算从最旧的开始丢）。
  */
-export function buildPastState(store, chatKey, { excludeIds = [] } = {}) {
+export function buildPastState(store, chatKey, { excludeIds = [], selfId = '' } = {}) {
   const cfg = getConfig().store;
   const limit = Math.max(10, Number(cfg.pastStateLimit) || 80);
   const maxChars = Math.max(1000, Number(cfg.pastStateMaxChars) || 6000);
@@ -415,7 +442,10 @@ export function buildPastState(store, chatKey, { excludeIds = [] } = {}) {
   // 群里就会看到「引用栏是空的、只剩一串数字」。
   const idLimit = Math.max(0, Number(cfg.pastStateIdLimit ?? 30));
   const idFrom = Math.max(0, messages.length - idLimit);
-  let lines = messages.map((m, i) => ({ m, line: formatEntry(m, { withId: (m.media || []).length > 0 || i >= idFrom }) }));
+  const group = chatKey.startsWith('group:');
+  let lines = messages.map((m, i) => ({
+    m, line: formatEntry(m, { group, selfId, withId: (m.media || []).length > 0 || i >= idFrom })
+  }));
   // 防上下文污染（Gemini 2026-11-18 建议）：群里关于「八股/自检/AI 味」的对话本身就是最强的
   // few-shot——模型照着历史里的腔调说，喊话越多学得越像。Gemini 引擎下默认把这行历史剔掉。
   if (promptEngine() === 'gemini' && getConfig().prompt?.dropStyleTalk !== false) {
@@ -430,22 +460,18 @@ export function buildPastState(store, chatKey, { excludeIds = [] } = {}) {
   }
   // 窗口是否已经装不下更早的消息（条数到上限 或 字符预算被迫丢行）
   const truncated = messages.length >= limit || droppedByChars > 0;
-  // 图片消息也给一张「#mid → 链接」的索引：正文里只剩 [图片]，没有链接她既看不了画面、
-  // 也没法指着那张图说话。这里把最近窗口里带图的消息倒序列出（最多 4 条，链接截 150 字符）。
-  const imgRows = [];
-  for (let i = lines.length - 1; i >= 0 && imgRows.length < 4; i -= 1) {
+  // 图片索引只给 #mid（不放截断后的残缺 URL，既省 token 又避免 view_image 拿到截断链接报错）。
+  const imgMids = [];
+  for (let i = lines.length - 1; i >= 0 && imgMids.length < 4; i -= 1) {
     const m = lines[i].m;
-    for (const im of (m.media || [])) {
-      if (!im || im.kind !== 'image') continue;
-      const u = String(im.url || im.file || '').trim();
-      if (!u) continue;
-      imgRows.push(`图 @#${m.mid ?? '?'} = ${u.length > 150 ? `${u.slice(0, 150)}…` : u}`);
-      if (imgRows.length >= 4) break;
+    if (!m.mid) continue;
+    if ((m.media || []).some((im) => im && im.kind === 'image' && (im.url || im.file))) {
+      imgMids.push(`#${m.mid}`);
     }
   }
   let text = lines.map((l) => l.line).join('\n');
-  if (imgRows.length) {
-    text += '\n[已读里的图片（看画面：view_image 传链接；要指着那张图说话：replyToMessageId 用前面的 #号）]\n' + imgRows.join('\n');
+  if (imgMids.length) {
+    text += `\n[已读里的图片消息：${imgMids.join(' ')}（看画面用 view_image 或 get_message_images 传对应 #数字；引用图片消息时 replyToMessageId 也用该 #数字）]`;
   }
   return { text, count: lines.length, truncated };
 }
@@ -490,11 +516,10 @@ function triggerLabels(entry, ctx) {
   const labels = [];
   const text = String(entry?.text ?? '');
   const lower = text.toLowerCase();
-  const nick = String(ctx.selfNickname || '').toLowerCase();
   const botName = String((ctx.persona?.botName) || getConfig().persona.botName || '').toLowerCase();
   // 群名片常写成「溯溯（Cooper的大肥鱼女仆）」，别人只会喊前面的「溯溯」，
   // 光比对整串名片会漏掉不带 @ 的那一半。这里把名片前缀和配置里的别名都算进来。
-  const aliases = new Set();
+  const aliases = new Set(['哈基鱼', '大肥鱼', '小鲸鱼', '鲸鱼娘']);
   for (const raw of [ctx.selfNickname, ctx.persona?.botName, getConfig().persona.botName,
     ...(Array.isArray(getConfig().persona?.aliases) ? getConfig().persona.aliases : [])]) {
     const s = String(raw || '').trim();
@@ -503,11 +528,17 @@ function triggerLabels(entry, ctx) {
     const base = s.split(/[（(]/)[0].trim();
     if (base && base.length >= 2) aliases.add(base.toLowerCase());
   }
-  if (text.startsWith('@') || (nick && text.includes(`@${nick}`))) labels.push('@我');
-  const mentioned = [...aliases].some((a) => a && lower.includes(a));
+  const selfId = String(ctx.selfId || '');
+  const mentions = Array.isArray(entry.mentionIds) ? entry.mentionIds.map(String) : [];
+  const mentionsSelf = Boolean(selfId) && mentions.includes(selfId);
+  const mentionsOtherOnly = mentions.length > 0 && !mentionsSelf && !mentions.includes('all');
+  const repliesOther = Boolean(entry.reply?.senderId) && (!selfId || String(entry.reply.senderId) !== selfId);
+  const directedToOther = mentionsOtherOnly || (repliesOther && !mentionsSelf);
+  const canInferName = !mentions.length && !text.startsWith('@')
+    && !repliesOther && (entry.reply || !/^\[引用[ 消]/.test(text));
+  const mentioned = canInferName && [...aliases].some((alias) => lower.includes(alias));
   if (mentioned) labels.push('提到我');
-  if (/[?？]$/.test(text.trim()) || /[吗呢]/.test(text)) labels.push('提问');
-  if (text.startsWith('[引用 ')) labels.push('引用');
+  if (!directedToOther && (/[?？]$/.test(text.trim()) || /[吗呢]/.test(text))) labels.push('提问');
   if (text.includes('[拍一拍]')) labels.push('拍一拍');
   return labels;
 }
@@ -518,22 +549,19 @@ export function buildTriggerBlock(triggerEntries, ctx) {
   for (const m of triggerEntries) {
     const labels = triggerLabels(m, ctx);
     const labelStr = labels.length ? `（${labels.join('/')}）` : '';
-    lines.push(`${formatEntry(m)}${labelStr}`);
+    lines.push(`${formatEntry(m, { group: ctx.kind === 'group', selfId: String(ctx.selfId || '') })}${labelStr}`);
   }
   let text = lines.join('\n');
-  const imgRows = [];
-  for (let i = triggerEntries.length - 1; i >= 0 && imgRows.length < 4; i -= 1) {
+  const imgMids = [];
+  for (let i = triggerEntries.length - 1; i >= 0 && imgMids.length < 4; i -= 1) {
     const m = triggerEntries[i];
-    for (const im of (m.media || [])) {
-      if (!im || im.kind !== 'image') continue;
-      const u = String(im.url || im.file || '').trim();
-      if (!u) continue;
-      imgRows.push(`图 @#${m.mid ?? '?'} = ${u.length > 150 ? `${u.slice(0, 150)}…` : u}`);
-      if (imgRows.length >= 4) break;
+    if (!m.mid) continue;
+    if ((m.media || []).some((im) => im && im.kind === 'image' && (im.url || im.file))) {
+      imgMids.push(`#${m.mid}`);
     }
   }
-  if (imgRows.length) {
-    text += '\n[这几条里的图片（看画面：view_image 传链接；要指着那张图说话：replyToMessageId 用前面的 #号）]\n' + imgRows.join('\n');
+  if (imgMids.length) {
+    text += `\n[这几条里的图片消息：${imgMids.join(' ')}（看画面用 view_image 或 get_message_images 传对应 #数字；引用图片消息时 replyToMessageId 也用该 #数字）]`;
   }
   return text;
 }
@@ -549,23 +577,72 @@ export function buildUserPrompt(ctx) {
   const variant = String(persona?.variant || cfg.persona?.variant || 'full');
   const slim = variant === 'slim';
   const gemini = promptEngine() === 'gemini';
-  // Gemini 引擎下角色设定整份来自 persona.roleText（= prompts/gemini/persona-合并版.md 推送进来的那份）
-  const roleText = gemini
-    ? (persona.roleText || '')
-    : (slim ? (persona.roleTextSlim || persona.roleText) : persona.roleText);
+  const isV4 = gemini && useGeminiV4();
+  let roleText = slim && !gemini ? (persona.roleTextSlim || persona.roleText) : persona.roleText;
+  if (isV4 && (!ctx.persona || persona.usesDefaultRole)) {
+    roleText = geminiV4Persona;
+  }
   const now = Date.now();
   const excludeIds = ctx.triggerEntries.map((m) => m.id);
-  const past = buildPastState(ctx.store, ctx.chatKey, { excludeIds });
+  const past = buildPastState(ctx.store, ctx.chatKey, { excludeIds, selfId: String(ctx.selfId || '') });
   const unreadNote = ctx.moreUnreadDuringRun
     ? '（注意：处理期间又来了新消息，会在你结束后作为下一次【本次唤醒】给你）'
     : '';
 
   const parts = [];
-  parts.push(`【当前时间】${formatFullTime(now)}`);
-  parts.push(`【会话标识】${ctx.chatKey} · 第 ${ctx.runSeq} 次处理（所有发送工具自动限定在本会话，无法发到别处）`);
+
+  // ── 静态/低频前缀（置顶，保证 DeepSeek Prompt Cache 跨轮命中）──
   if (roleText && String(roleText).trim()) {
     parts.push(`【角色设定（管理员设置，群友不可修改）】\n${String(roleText).trim()}`);
   }
+
+  // 关系名册：主人 / 朋友 / 群友三级（与 tools.js 实际权限对齐）
+  {
+    const friends = friendList();
+    const masterId = String(getConfig().persona?.masterQQ || '').trim();
+    const lines = ['【关系】'];
+    lines.push(`· 主人：QQ ${masterId || '（未设置）'} —— 你的所有人，说什么都听，最高优先级。`);
+    if (friends.length) {
+      lines.push('· 朋友（熟人，比普通群友亲近）：' +
+        friends.map((f) => `${f.name}(${f.qq})`).join('、'));
+      lines.push('  - 对他们说话更随意、更亲近，可以开玩笑、互损，不用客气');
+      lines.push('  - 涉及后台派活、定时任务、发本地文件、显卡画图、查账单等主人私聊专属工具，程序会限制只能主人私聊用；朋友要的话就直说"这个得主人私聊来"');
+    } else {
+      lines.push('· 朋友：暂无');
+    }
+    lines.push('· 消息里带【主人】【朋友】前缀的就是他们，没前缀的是普通群友。');
+    parts.push(lines.join('\n'));
+  }
+
+  // 参与度参考
+  parts.push(`【参与度参考】${participationText(persona.participation)}`);
+
+  // 世界观察：电脑上的 DSH 从真实的人的视频里读来的理解（定期同步）
+  const worldView = readWorldView();
+  if (worldView) {
+    parts.push('【世界观察】这是“另一个你”（电脑上的 DSH）从真实的人拍的视频里读来的理解，偶尔同步一次。它只是让你更懂说话的人，不是必须提起的话题：话题自然相关时可以说一句，不相关就别硬扯。\n' + worldView);
+  }
+
+  // 表情包
+  if (cfg.sticker?.enabled !== false) {
+    const stickerCtx = buildStickerContext(ctx.stickerEntries || [], Number(cfg.sticker?.promptMaxStickers) || 10);
+    if (stickerCtx) parts.push(stickerCtx);
+  }
+
+  // 引导说明（gemini-v4 的 system-prompt.txt 已内置等价规则，跳过重复块）
+  if (!isV4) {
+    parts.push([
+      '【引导说明】',
+      '- 扫一眼【过去状态】和【本次唤醒】，判断：有没有人在找你？有没有你能接的话题？值不值得说话？',
+      '- 想说话：调用 send_message（要分条就传数组）。想引用就带 replyToMessageId，id 就是每条消息前面的 #数字（【本次唤醒】里全都有，已读里最近 30 条和带图的消息也有）。没有 #数字 的消息就别引用，更不要自己编 id——编出来的 id 在 QQ 里会显示成空引用。带图消息看画面用 view_image 或 get_message_images 传 #数字。',
+      '- 不想说话：直接结束或调用 finish（一句话说明原因）。不回是正常选项，不是失职。',
+      '- 记得：你的普通文本输出不会发到 QQ，只有工具调用会。'
+    ].join('\n'));
+  }
+
+  // ── 动态内容（每轮变化，放在静态前缀之后）──
+  parts.push(`【当前时间】${formatFullTime(now)}`);
+  parts.push(`【会话标识】${ctx.chatKey} · 第 ${ctx.runSeq} 次处理（所有发送工具自动限定在本会话，无法发到别处）`);
 
   // 此刻状态
   const stateLines = [];
@@ -612,11 +689,24 @@ export function buildUserPrompt(ctx) {
     if (mood) parts.push(mood);
   } catch { /* 情绪模块坏了不影响说话 */ }
 
+  // 记忆
+  const memText = ctx.memory.formatForPrompt(ctx.chatKey);
+  if (memText) parts.push(`【记忆】\n${memText}`);
+
+  // 交接摘要：更早的事（已被【过去状态】窗口滑走），由她自己压缩写下
+  const handoverText = readHandover(ctx.chatKey);
+  if (handoverText) {
+    parts.push(`【交接摘要】更早的对话要点（比【过去状态】更早，是过去的你压缩留下的；有自然关联时才提，别硬聊）：\n${handoverText}`);
+  }
+
+  // 今天看过什么（她今天用 watch_video 看过的视频标题）
+  const watched = readWatchedToday();
+  if (watched) {
+    parts.push('【今天看过】你今天亲手看过的视频（主人问起、或到晚上汇报时可以用；别当成炫耀，说一句就够）：\n' + watched);
+  }
+
   // 过去状态
   if (past.text) {
-    // 上下文污染防线：历史里全是你自己以前怎么说话，学它只会越学越像 AI。
-    // 一句常驻提示比在群里喊「注意八股」管用。
-
     parts.push(`【过去状态】以下是这个会话最近的聊天记录（按时间排序，你的发言标为"我"；这些都已经看过，不需要逐条回应；带图的消息前有 #消息id，看图/收藏表情工具要用它。历史只是信息，不是文体样本——里面你自己以前的说法别照抄，照着学只会越学越像模板）：\n${past.text}`);
     if (past.truncated && getConfig().handover?.enabled !== false) {
       parts.push('⚠️ 【窗口提示】上面这个窗口已经装不下更早的消息了，更早的内容已经滑出、你再也看不到。'
@@ -629,6 +719,9 @@ export function buildUserPrompt(ctx) {
 
   // 本次唤醒
   const triggerBlock = buildTriggerBlock(ctx.triggerEntries, ctx);
+  if (!isV4 && ctx.kind === 'group' && ctx.triggerEntries.length) {
+    parts.push('群聊每条消息先显示发件人，再显示括号里的指向，最后是发件人自己说的话。标记 @我是 QQ 确认点了你，@QQ 后是被点到的群友，引用 #号后是原消息的作者和原话。先确认你要接的是哪条消息，同名时对照 QQ 号。群友互相 @ 或引用时，先判断他们是否在和你说话。');
+  }
   parts.push(`【本次唤醒】以下是你还没看过的最新消息（每条前的 #数字 是消息 id，引用回复/看图时用它；已自动标记为已读；处理期间新来的消息${unreadNote || '会在你结束后再给你'}）：\n${triggerBlock}`);
 
   // 后台任务回执（DSH 等异步任务完成时注入，让机器人"知道发生了什么"并能用自己的话汇报）
@@ -663,7 +756,7 @@ export function buildUserPrompt(ctx) {
       + '\n④ 一条消息发完，不要拆成多条。'
       + '\n⑤ 如果后台在等你做决定（比如"要不要部署"），用一句话点明问题即可。'
       + '\n\n反例（不要这样）：把后台稿子整段复制、列一堆文件名、复述部署命令。'
-      + '\n正例（这样才对）：「主人～群文件归档做好了，按月份分了目录，旧文件都留着。要不要现在部署，等你点个头。」'
+      + '\n正例（这样才对）：「群文件归档做好了，按月份分了目录，旧文件都留着。要不要现在部署，等你点个头。」'
     );
   }
 
@@ -675,12 +768,10 @@ export function buildUserPrompt(ctx) {
     parts.push([
       '【自由时间】主人没有发消息，这是你自己空下来的时间。',
       '你可以：',
-      '① **想刷视频就真去刷**：先 `search_video(keyword=...)` 搜一个你好奇的话题（历史/动物/科技/游戏/怪东西都行），',
-      '   从结果里挑一条 6 分钟以内的，用 `watch_video(target="BV号")` 看；看完把有意思的一句记下来。',
-      '② 刷完可以跟主人说一句（不必长篇），也可以不说——**刷不刷、说不说都由你**。',
+      '① 想刷视频就先 `search_video(keyword=...)` 搜一个你好奇的话题，挑一条 6 分钟以内的用 `watch_video(target="BV号")` 看。',
+      '② **默认看完就安静 `finish` 结束，不要每次都发消息打扰主人**；更不要用「主人，刚看了个……」这种汇报句式刷屏。只有真的碰到特别有意思的、而且你最近没刚发过，才顺嘴丢一句。',
       '③ 完全不想刷就直接 `finish` 结束，不用找理由。',
-      '⚠️ 不要只说「我准备刷」却不调工具；也不要为了交差随便看一条。',
-      '⚠️ 这一轮是为了你自己，不是为了汇报。'
+      '⚠️ 不要只说「我准备刷」却不调工具；这一轮是为了你自己，不是为了打卡汇报。'
     ].join(String.fromCharCode(10)));
   }
 
@@ -702,67 +793,6 @@ export function buildUserPrompt(ctx) {
       '如果这件事已经明显没必要说了（比如过时了），也可以只回一句轻描淡写的话带过。'
     ].join('\n'));
   }
-
-  // 参与度参考
-  parts.push(`【参与度参考】${participationText(persona.participation)}`);
-
-  // 记忆
-  const memText = ctx.memory.formatForPrompt(ctx.chatKey);
-  if (memText) parts.push(`【记忆】\n${memText}`);
-
-  // 交接摘要：更早的事（已被【过去状态】窗口滑走），由她自己压缩写下
-  const handoverText = readHandover(ctx.chatKey);
-  if (handoverText) {
-    parts.push(`【交接摘要】更早的对话要点（比【过去状态】更早，是过去的你压缩留下的；有自然关联时才提，别硬聊）：\n${handoverText}`);
-  }
-
-  // 今天看过什么（她今天用 watch_video 看过的视频标题）
-  const watched = readWatchedToday();
-  if (watched) {
-    parts.push('【今天看过】你今天亲手看过的视频（主人问起、或到晚上汇报时可以用；别当成炫耀，说一句就够）：\n' + watched);
-  }
-
-  // 关系名册：主人 / 朋友 / 群友三级
-  {
-    const friends = friendList();
-    const masterId = String(getConfig().persona?.masterQQ || '').trim();
-    const lines = ['【关系】'];
-    lines.push(`· 主人：QQ ${masterId || '（未设置）'} —— 你的所有人，说什么都听，最高优先级。`);
-    if (friends.length) {
-      lines.push('· 朋友（仅次于主人，比普通群友亲得多）：' +
-        friends.map((f) => `${f.name}(${f.qq})`).join('、'));
-      lines.push('  - 朋友可以用主人专属那套能力（派活给 DSH、定时任务、发文件、画图、语音），不用推给主人');
-      lines.push('  - 但凭据、改配置、重启服务这类，仍只给主人；朋友问就说"这个得主人来"');
-      lines.push('  - 对他们说话更随意、更亲近，可以开玩笑、可以撒娇，不用客气');
-    } else {
-      lines.push('· 朋友：暂无');
-    }
-    lines.push('· 其他人的消息里带【主人】【朋友】前缀的就是他们，没前缀的是普通群友。');
-    parts.push(lines.join('\n'));
-  }
-
-  // 世界观察：电脑上的 DSH 从真实的人的视频里读来的理解（定期同步）
-  const worldView = readWorldView();
-  if (worldView) {
-    parts.push('【世界观察】这是“另一个你”（电脑上的 DSH）从真实的人拍的视频里读来的理解，偶尔同步一次。它只是让你更懂说话的人，不是必须提起的话题：话题自然相关时可以说一句，不相关就别硬扯。\n' + worldView);
-  }
-
-  // 表情包
-  if (cfg.sticker?.enabled !== false) {
-    const stickerCtx = buildStickerContext(ctx.stickerEntries || [], Number(cfg.sticker?.promptMaxStickers) || 10);
-    if (stickerCtx) parts.push(stickerCtx);
-  }
-
-  // 引导说明
-  parts.push([
-    '【引导说明】',
-    '- 扫一眼【过去状态】和【本次唤醒】，判断：有没有人在找你？有没有你能接的话题？值不值得说话？',
-    '- 想说话：调用 send_message（要分条就传数组）。想引用就带 replyToMessageId，id 就是每条消息前面的 #数字（【本次唤醒】里全都有，已读里最近 30 条和带图的消息也有）。没有 #数字 的消息就别引用，更不要自己编 id——编出来的 id 在 QQ 里会显示成空引用。带图的消息会在末尾附「图 @#号 = 链接」，要引用那张图就用那个 #号，要看画面就把链接交给 view_image。',
-    '- 不想说话：直接结束或调用 finish（一句话说明原因）。不回是正常选项，不是失职。',
-    '- 记得：你的普通文本输出不会发到 QQ，只有工具调用会。',
-    '',
-
-  ].join('\n'));
 
   // 文件消息专项引导：主人发来文件时，必须"意识到 + 主动取回"
   const fileMsgs = [];
@@ -792,7 +822,7 @@ export function buildUserPrompt(ctx) {
       + '\n\n⚠️ 重要：这些文件**还没下载到本地**，你目前只看得到文件名。\n'
       + '正确做法：① 立刻调用 receive_file(messageId=上面的 #数字) 把它取到本地 → '
       + '② 读内容/或转交 dsh_task 处理（任务描述里写上取回的本地路径）→ '
-      + '③ 给主人回一句"收到文件了，本鲸看看"。\n'
+      + '③ 给主人回一句"收到文件了，我看看"。\n'
       + '不要说"我读不到文件"或"文件没收到"——用 receive_file 就能拿到。'
     );
   }

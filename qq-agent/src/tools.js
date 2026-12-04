@@ -9,8 +9,9 @@ import os from 'node:os';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
 import { getConfig, ROOT, DATA_DIR } from './config.js';
-import { normalizeMessageList, unquoteJsonString } from './util.js';
+import { normalizeMessageList, unquoteJsonString, todayKey } from './util.js';
 import { splitOnCjkSpace } from './style-split.js';
 import { formatStickerList } from './stickers.js';
 import { validateImageUrl, safeFetchBinary } from './safe-fetch.js';
@@ -18,12 +19,45 @@ import { webSearch, webFetch, anysearchSearch } from './web-search.js';
 import { htmlToText, looksStructured, extractMeta } from './html-text.js';
 import { scanMessages, dropOffending } from './phrase-guard.js';
 
-// 本工具允许读发的本地目录：项目内的 workspace/ 与 dsh-work/，外加系统临时目录。
-// 不写死部署路径（历史上是 /root/qq-agent-v2/...），换机器/换目录自动跟着走。
-const WORKSPACE_DIR = path.join(ROOT, 'workspace');
-const DSH_WORK_DIR = path.join(ROOT, 'dsh-work');
-const TEMP_DIRS = ['/tmp', ...(process.env.TMPDIR ? [process.env.TMPDIR] : [])];
-const LOCAL_PATH_PREFIXES = [WORKSPACE_DIR, DSH_WORK_DIR, ...TEMP_DIRS];
+const LOCAL_ARTIFACT_DIRS = [path.join(ROOT, 'workspace'), path.join(ROOT, 'dsh-work')];
+
+async function resolveArtifact(file, maxBytes) {
+  if (!path.isAbsolute(file)) throw new Error('产物路径必须是绝对路径');
+  const target = await fs.promises.realpath(file);
+  const roots = await Promise.all(LOCAL_ARTIFACT_DIRS.map((root) => fs.promises.realpath(root).catch(() => null)));
+  const inside = roots.some((root) => {
+    if (!root) return false;
+    const relative = path.relative(root, target);
+    return relative && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+  });
+  if (!inside) throw new Error('只能发送工作目录内的产物');
+  const stat = await fs.promises.stat(target);
+  if (!stat.isFile() || stat.size > maxBytes) throw new Error('产物不是普通文件或超过大小上限');
+  return target;
+}
+
+function beginEffect(ctx) {
+  ctx.signal?.throwIfAborted();
+  ctx.markEffect?.();
+}
+
+function sendOptions(ctx) {
+  return { signal: ctx.signal, onAttempt: ctx.markEffect };
+}
+
+function validateReplyId(ctx, value) {
+  const id = String(value ?? '').trim();
+  if (!/^-?[1-9]\d*$/.test(id)) return null;
+
+  const matches = (message) => String(message?.mid ?? '') === id;
+  if (ctx.session?.trigger?.some(matches)) return id;
+  try {
+    if (ctx.store.recent(ctx.chatKey, { limit: 200 }).some(matches)) return id;
+  } catch { /* 近期记录不可读时只允许本轮消息 */ }
+
+  ctx.emit?.('log', { level: 'warn', message: `[send] 引用 id ${id} 不在本会话最近消息里，已丢弃引用` });
+  return null;
+}
 
 // 下载图片并转成 dataURL（供视觉模型读图）。
 //
@@ -316,9 +350,11 @@ export async function flattenSegmentsInline(onebot, segments, { maxItems = 24, m
     }
   }
   if (gallery.size) {
-    const tail = [...gallery.entries()].map(([no, g]) => (g && typeof g === 'object' ? `图${no} = ${g.url}${g.mid ? `  (#${g.mid})` : ''}` : `图${no} = ${g}`)).join('\n');
+    const entries = [...gallery.entries()].slice(0, 4);
+    const tail = entries.map(([no, g]) => (g && typeof g === 'object' ? `图${no} = ${g.url}${g.mid ? `  (#${g.mid})` : ''}` : `图${no} = ${g}`)).join('\n');
+    const extra = gallery.size > 4 ? `\n（其余 ${gallery.size - 4} 张图未展开，要看请调 read_forward）` : '';
     lines.push('[转发里的图片（要看用 view_image 传对应链接）]');
-    lines.push(tail);
+    lines.push(tail + extra);
   }
   return { text: lines.join('\n'), count: lines.length };
 }
@@ -453,7 +489,7 @@ async function biliReportPlayed({ aid, bvid, cid, sessdata = '', cookie = '' }) 
   const statePath = path.join(DATA_DIR, 'bili-reported.json');
   let state = {};
   try { state = JSON.parse(fs.readFileSync(statePath, 'utf-8')); } catch { state = {}; }
-  const day = new Date().toISOString().slice(0, 10);
+  const day = todayKey();
   const key = String(bvid);
   if (state[key] === day) return { ok: true, skipped: true };
 
@@ -928,37 +964,9 @@ export function buildToolDefs() {
               return ok({ sent: 0, note: '整批都是表态句，这一轮不发了。别解释、别道歉，直接结束或说点具体的。' });
             }
           }
-          // 群聊默认用 QQ 的「引用回复」发出去：模型没显式指定 replyToMessageId 时，
-          // 自动引用本次唤醒的最新一条别人的消息，保证群里每条回话都挂在被回的那条下面。
-          let replyTo = args.replyToMessageId ?? null;
-          // 自动引用收窄：只有「同一批里有两个以上不同的人在叫你」时才自动挂引用。
-          // 之前群里每条都自动引用最新一条，被引对象是卡片/已失效消息时 QQ 会渲染成
-          // 「空引用栏 + 一串数字」，看起来像机器人抽风。
-          if ((replyTo === null || replyTo === '') && String(ctx.chatKey || '').startsWith('group:')
-              && getConfig().groupQuoteReply !== false) {
-            const trig = Array.isArray(ctx.session?.trigger) ? ctx.session.trigger : [];
-            const others = trig.filter((m) => m && m.mid != null && !m.self);
-            const senders = new Set(others.map((m) => String(m.senderId ?? m.mid)));
-            if (senders.size >= 2) {
-              const lastTrig = others[others.length - 1];
-              if (lastTrig) replyTo = lastTrig.mid;
-            }
-          }
-          // 引用 id 必须是我们确实见过的消息，编出来的 id 在 QQ 里就是空引用
-          if (replyTo !== null && replyTo !== '') {
-            const known = new Set();
-            const seen = Array.isArray(ctx.session?.trigger) ? ctx.session.trigger : [];
-            for (const m of seen) if (m && m.mid != null) known.add(String(m.mid));
-            try {
-              for (const m of ctx.store.recent(ctx.chatKey, { limit: 200 })) if (m && m.mid != null) known.add(String(m.mid));
-            } catch { /* 读不到就只信任 trigger */ }
-            if (!known.has(String(replyTo).trim())) {
-              ctx.emit?.('log', { level: 'warn', message: `[send] 引用 id ${replyTo} 不在本会话最近消息里，已丢弃引用` });
-              replyTo = null;
-            }
-          }
           const result = await ctx.sender.sendTextBatch(ctx.chatKey, messages, {
-            replyToMessageId: replyTo,
+            ...sendOptions(ctx),
+            replyToMessageId: validateReplyId(ctx, args.replyToMessageId),
             atUserId: args.atUserId ?? null
           });
           ctx.session.sent.push(...result.sent.map((s) => ({ type: 'text', text: s.text, at: s.at })));
@@ -1002,15 +1010,9 @@ export function buildToolDefs() {
           if (localSticker) {
             const buf = await fs.promises.readFile(localSticker);
             if (buf.length > 0) {
-              let replyLocal = args.replyToMessageId ?? null;
-              if ((replyLocal === null || replyLocal === '') && String(ctx.chatKey || '').startsWith('group:')
-                  && getConfig().groupQuoteReply !== false) {
-                const trig0 = Array.isArray(ctx.session?.trigger) ? ctx.session.trigger : [];
-                const last0 = [...trig0].reverse().find((m) => m && m.mid != null && !m.self);
-                if (last0) replyLocal = last0.mid;
-              }
+              beginEffect(ctx);
               const r0 = await ctx.onebot.sendImageBuffer(ctx.kind, ctx.chatId, buf, {
-                replyToMessageId: replyLocal, atUserId: args.atUserId ?? null
+                replyToMessageId: validateReplyId(ctx, args.replyToMessageId), atUserId: args.atUserId ?? null
               });
               ctx.stickers.markUsed(sticker.id, String(ctx.session.triggerText || '').slice(0, 100));
               ctx.session.sent.push({ type: 'sticker', text: `[表情包:${sticker.desc || sticker.id}]`, at: new Date().toLocaleTimeString('zh-CN', { hour12: false }) });
@@ -1019,41 +1021,17 @@ export function buildToolDefs() {
             }
           }
           if (!sticker.url) return err(`表情 ${sticker.id} 没有可发送的图片地址`);
+          let stickerBuffer;
           try {
-            await validateImageUrl(sticker.url); // 只允许公网 http(s)，防止本地库被污染后诱导 OneBot 抓内网
+            stickerBuffer = (await safeFetchBinary(sticker.url, { signal: ctx.signal })).buffer;
           } catch (error) {
             return err(`表情 ${sticker.id} 的图片地址不合法，已拒绝发送：${error?.message ?? error}`);
           }
-          // 群聊默认带引用，与 send_message 保持一致
-          let replyTo = args.replyToMessageId ?? null;
-          // 自动引用收窄：只有「同一批里有两个以上不同的人在叫你」时才自动挂引用。
-          // 之前群里每条都自动引用最新一条，被引对象是卡片/已失效消息时 QQ 会渲染成
-          // 「空引用栏 + 一串数字」，看起来像机器人抽风。
-          if ((replyTo === null || replyTo === '') && String(ctx.chatKey || '').startsWith('group:')
-              && getConfig().groupQuoteReply !== false) {
-            const trig = Array.isArray(ctx.session?.trigger) ? ctx.session.trigger : [];
-            const others = trig.filter((m) => m && m.mid != null && !m.self);
-            const senders = new Set(others.map((m) => String(m.senderId ?? m.mid)));
-            if (senders.size >= 2) {
-              const lastTrig = others[others.length - 1];
-              if (lastTrig) replyTo = lastTrig.mid;
-            }
-          }
-          // 引用 id 必须是我们确实见过的消息，编出来的 id 在 QQ 里就是空引用
-          if (replyTo !== null && replyTo !== '') {
-            const known = new Set();
-            const seen = Array.isArray(ctx.session?.trigger) ? ctx.session.trigger : [];
-            for (const m of seen) if (m && m.mid != null) known.add(String(m.mid));
-            try {
-              for (const m of ctx.store.recent(ctx.chatKey, { limit: 200 })) if (m && m.mid != null) known.add(String(m.mid));
-            } catch { /* 读不到就只信任 trigger */ }
-            if (!known.has(String(replyTo).trim())) {
-              ctx.emit?.('log', { level: 'warn', message: `[send] 引用 id ${replyTo} 不在本会话最近消息里，已丢弃引用` });
-              replyTo = null;
-            }
-          }
+          if (!detectMime(stickerBuffer)) return err('表情图片格式不受支持');
           const result = await ctx.sender.sendSticker(ctx.chatKey, sticker, {
-            replyToMessageId: replyTo,
+            ...sendOptions(ctx),
+            buffer: stickerBuffer,
+            replyToMessageId: validateReplyId(ctx, args.replyToMessageId),
             atUserId: args.atUserId ?? null
           });
           ctx.stickers.markUsed(sticker.id, String(ctx.session.triggerText || '').slice(0, 100));
@@ -1072,7 +1050,8 @@ export function buildToolDefs() {
         type: 'object',
         properties: {
           prompt: { type: 'string', description: '画面描述，越具体越好' },
-          size: { type: 'string', description: '可选：1024x1024（默认）/ 1024x1536 / 1536x1024' }
+          size: { type: 'string', description: '可选：1024x1024（默认）/ 1024x1536 / 1536x1024' },
+          replyToMessageId: { type: ['integer', 'string'], description: '可选：要引用的本会话消息 id（聊天记录里的 #数字）' }
         },
         required: ['prompt']
       },
@@ -1150,19 +1129,12 @@ export function buildToolDefs() {
           }
 
           // 发送：本地 buffer 优先（不依赖图床），否则用 URL
-          let replyMid = args.replyToMessageId ?? null;
-          if ((replyMid === null || replyMid === '') && String(ctx.chatKey || '').startsWith('group:')
-              && getConfig().groupQuoteReply !== false) {
-            const trig = Array.isArray(ctx.session?.trigger) ? ctx.session.trigger : [];
-            const last = [...trig].reverse().find((m) => m && m.mid != null && !m.self);
-            if (last) replyMid = last.mid;
-          }
-          let r;
-          if (buffer) {
-            r = await ctx.onebot.sendImageBuffer(ctx.kind, ctx.chatId, buffer, { replyToMessageId: replyMid });
-          } else {
-            r = await ctx.onebot.sendImage(ctx.kind, ctx.chatId, imageUrl, { replyToMessageId: replyMid });
-          }
+          if (!buffer) buffer = (await safeFetchBinary(imageUrl, { signal: ctx.signal })).buffer;
+          if (!detectMime(buffer)) return err('生成的图片格式不受支持');
+          beginEffect(ctx);
+          const r = await ctx.onebot.sendImageBuffer(ctx.kind, ctx.chatId, buffer, {
+            replyToMessageId: validateReplyId(ctx, args.replyToMessageId)
+          });
           ctx.session.sent.push({ type: 'image', text: '[生成的图片]', at: new Date().toLocaleTimeString('zh-CN', { hour12: false }) });
           ctx.emit('session-update', ctx.session.id);
           return ok({ generated: true, messageId: r?.message_id ?? null, note: '图片已发出。' });
@@ -1177,7 +1149,7 @@ export function buildToolDefs() {
       parameters: {
         type: 'object',
         properties: {
-          imageUrl: { type: 'string', description: '图片地址：公网 http(s) URL 或本地文件绝对路径（限 workspace/ 或 dsh-work/ 或 /tmp）' },
+          imageUrl: { type: 'string', description: '图片地址：公网 http(s) URL 或本地文件绝对路径（本地文件限主人私聊与 workspace/ 或 dsh-work/）' },
           replyToMessageId: { type: ['integer', 'string'], description: '可选：要引用的消息 id（聊天记录里的 #数字）' },
           atUserId: { type: ['integer', 'string'], description: '可选：要 @ 的 QQ 号' }
         },
@@ -1187,25 +1159,18 @@ export function buildToolDefs() {
         try {
           const raw = String(args.imageUrl ?? '').trim();
           if (!raw) return err('imageUrl 不能为空');
-          // 本地路径检查（workspace 内）
-          const isLocal = raw.startsWith('/');
-          if (isLocal) {
-            const allowedPrefixes = LOCAL_PATH_PREFIXES;
-            const okPath = allowedPrefixes.some((p) => raw.startsWith(p)) && !raw.includes('..');
-            if (!okPath) return err('本地图片路径不在允许范围（仅 workspace 或 /tmp）');
-            try {
-              const fs2 = await import('node:fs');
-              if (!fs2.existsSync(raw)) return err(`图片文件不存在: ${raw}`);
-            } catch (e) { return err('无法访问本地文件: ' + (e?.message || e)); }
+          let image;
+          if (path.isAbsolute(raw)) {
+            if (!ctx.isMaster || ctx.kind !== 'private') return err('本地图片仅能在主人私聊中发送');
+            const target = await resolveArtifact(raw, 12 * 1024 * 1024);
+            image = await fs.promises.readFile(target);
           } else {
-            try {
-              await validateImageUrl(raw); // 公网 http(s) 校验（拒绝内网）
-            } catch (error) {
-              return err(`图片地址不合法，已拒绝发送：${error?.message ?? error}`);
-            }
+            image = (await safeFetchBinary(raw, { signal: ctx.signal })).buffer;
           }
-          const result = await ctx.sender.sendImage(ctx.chatKey, raw, {
-            replyToMessageId: args.replyToMessageId ?? null,
+          if (!detectMime(image)) return err('图片格式不受支持');
+          const result = await ctx.sender.sendImage(ctx.chatKey, image, {
+            ...sendOptions(ctx),
+            replyToMessageId: validateReplyId(ctx, args.replyToMessageId),
             atUserId: args.atUserId ?? null
           });
           ctx.session.sent.push({ type: 'image', text: `[图片:${String(raw).split('/').pop().slice(0, 50)}]`, at: new Date().toLocaleTimeString('zh-CN', { hour12: false }) });
@@ -1245,9 +1210,11 @@ export function buildToolDefs() {
           if (action === 'cancel') {
             const id = String(args.taskId || '').trim();
             if (!id) return err('取消任务需要 taskId（可先用 action=list 查看）');
+            beginEffect(ctx);
             return ST.removeTask(id) ? ok('已取消任务 ' + id) : err('没找到任务 ' + id);
           }
           if (action === 'clear') {
+            beginEffect(ctx);
             const n = ST.clearTasks(ctx.chatKey);
             return ok('已清空 ' + n + ' 条定时任务。');
           }
@@ -1261,6 +1228,7 @@ export function buildToolDefs() {
           if (!Number.isFinite(at)) return err('at 格式不对，应为 YYYY-MM-DDTHH:MM:SS');
           if (at <= now.getTime()) return err('at 是过去的时间，请给未来的时间');
           const repeat = String(args.repeat || 'none').toLowerCase();
+          beginEffect(ctx);
           const t = ST.addTask({ chatKey: ctx.chatKey, text, at, repeat });
           const diffMin = Math.round((at - now.getTime()) / 60000);
           return ok({
@@ -1333,6 +1301,7 @@ export function buildToolDefs() {
             if (!res.ok) return err('下载失败 HTTP ' + res.status);
             buf = Buffer.from(await res.arrayBuffer());
           }
+          beginEffect(ctx);
           fsmod.writeFileSync(dest, buf);
 
           // ③ 文本类文件直接读出内容，图片交给视觉，其它类型给出路径
@@ -1364,7 +1333,7 @@ export function buildToolDefs() {
       parameters: {
         type: 'object',
         properties: {
-          filePath: { type: 'string', description: '本地文件绝对路径（限 dsh-work/ 或 workspace/ 或 /tmp）' },
+          filePath: { type: 'string', description: '本地文件绝对路径（限 dsh-work/ 或 workspace/）' },
           fileName: { type: 'string', description: '可选：发送时显示的文件名' }
         },
         required: ['filePath']
@@ -1373,15 +1342,8 @@ export function buildToolDefs() {
         try {
           const raw = String(args.filePath ?? '').trim();
           if (!raw) return err('filePath 不能为空');
-          const allowedPrefixes = [DSH_WORK_DIR, WORKSPACE_DIR, ...TEMP_DIRS];
-          const okPath = allowedPrefixes.some((p) => raw.startsWith(p)) && !raw.includes('..');
-          if (!okPath) return err('文件路径不在允许范围（仅 dsh-work/workspace/tmp）');
-          const fs2 = await import('node:fs');
-          if (!fs2.existsSync(raw)) return err(`文件不存在: ${raw}`);
-          const stat = fs2.statSync(raw);
-          if (!stat.isFile()) return err('目标不是文件');
-          if (stat.size > 50 * 1024 * 1024) return err('文件超过 50MB 上限');
-          const result = await ctx.sender.sendFile(ctx.chatKey, raw, String(args.fileName || '').trim() || undefined);
+          const target = await resolveArtifact(raw, 50 * 1024 * 1024);
+          const result = await ctx.sender.sendFile(ctx.chatKey, target, String(args.fileName || '').trim() || undefined, sendOptions(ctx));
           ctx.session.sent.push({ type: 'file', text: `[文件:${String(args.fileName || raw.split('/').pop())}]`, at: new Date().toLocaleTimeString('zh-CN', { hour12: false }) });
           ctx.emit('session-update', ctx.session.id);
           return ok({ sent: true, fileId: result?.file_id ?? null, note: '文件已发送。' });
@@ -1465,6 +1427,7 @@ export function buildToolDefs() {
       },
       async execute(ctx, args) {
         try {
+          beginEffect(ctx);
           const entry = ctx.stickers.note(String(args.stickerId), { note: args.note, tags: args.tags, usage: args.usage });
           if (!entry) return err(`找不到表情 ${args.stickerId}`);
           return ok({ updated: true, id: entry.id, localNote: entry.localNote, tags: entry.tags });
@@ -1490,6 +1453,7 @@ export function buildToolDefs() {
           if (!entry) return err(`在当前会话找不到消息 ${args.messageId}。${midHint(ctx)}`);
           const imageMedia = (entry.media || []).find((m) => m.kind === 'image' && m.url);
           if (!imageMedia) return err('该消息没有可收藏的图片');
+          beginEffect(ctx);
           const saved = ctx.stickers.collect(args.messageId, { url: imageMedia.url, note: String(args.note ?? '') });
           return ok({ collected: true, id: saved.id, note: saved.localNote });
         } catch (error) {
@@ -1532,6 +1496,7 @@ export function buildToolDefs() {
           if (!buf.length) return err('语音合成出来是空的，改用文字回复吧');
           // ⚠️ 语音不挂引用（reply 段）：实测「回复 + 语音」在 QQ 客户端里显示成打不开的语音，
           //    去掉引用后群里能正常播放。语音靠内容本身表达指向，不需要引用。
+          beginEffect(ctx);
           const res = await ctx.onebot.sendRecord(ctx.kind, ctx.chatId, buf, {});
           ctx.session?.sent?.push({
             type: 'voice',
@@ -1569,9 +1534,9 @@ export function buildToolDefs() {
             if (!Number.isInteger(target) || target <= 0) {
               return err(`targetUserId 必须是正整数的 QQ 号（收到：${JSON.stringify(args.targetUserId)}）。${memberHint(ctx)}`);
             }
-            await ctx.sender.poke(ctx.chatKey, target);
+            await ctx.sender.poke(ctx.chatKey, target, sendOptions(ctx));
           } else {
-            await ctx.sender.poke(ctx.chatKey, null);
+            await ctx.sender.poke(ctx.chatKey, null, sendOptions(ctx));
           }
           return ok({ poked: true });
         } catch (error) {
@@ -1599,6 +1564,9 @@ export function buildToolDefs() {
             messageId: m.mid ?? undefined,
             time: new Date(m.ts).toLocaleString('zh-CN', { hour12: false, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }),
             sender: m.self ? '我' : m.senderName,
+            senderId: m.self ? ctx.selfId : m.senderId,
+            mentionIds: m.mentionIds ?? undefined,
+            reply: m.reply ?? undefined,
             text: m.text
           }))
         });
@@ -1638,7 +1606,8 @@ export function buildToolDefs() {
           messageId: entry.mid,
           time: new Date(entry.ts).toLocaleString('zh-CN', { hour12: false }),
           sender: entry.self ? '我' : entry.senderName,
-          senderId: entry.senderId,
+          senderId: entry.self ? ctx.selfId : entry.senderId,
+          mentionIds: entry.mentionIds ?? undefined,
           text: entry.text,
           reply: entry.reply
         });
@@ -1989,7 +1958,7 @@ export function buildToolDefs() {
             try {
               const rep = await biliReportPlayed({
                 aid: d.aid, bvid: d.bvid, cid: d.cid,
-                sessdata, cookie: biliCookie || cookie
+                sessdata, cookie: biliCookie
               });
               if (rep?.skipped) meta.push('历史：今天已上报过这条');
               else if (rep?.ok) meta.push('历史：已记入观看历史');
@@ -1998,9 +1967,9 @@ export function buildToolDefs() {
 
             // 稍后再看：比历史稳，列表超过 50 条自动清最早的
             try {
-              const tcv = await biliAddToview({ aid: d.aid, cookie: biliCookie || cookie, sessdata });
+              const tcv = await biliAddToview({ aid: d.aid, cookie: biliCookie, sessdata });
               if (tcv?.ok) {
-                const trim = await biliTrimToview(biliCookie || cookie, 50);
+                const trim = await biliTrimToview(biliCookie, 50);
                 meta.push('稍后再看：已加入' + (trim?.removed ? '（清理了 ' + trim.removed + ' 条旧的）' : ''));
               } else {
                 meta.push('稍后再看：加入未成功（' + (tcv?.reason || 'code ' + tcv?.code) + '）');
@@ -2207,6 +2176,7 @@ export function buildToolDefs() {
           }
           const buf = Buffer.from(await res.arrayBuffer());
           if (!buf.length) return err('语音服务返回了空音频');
+          beginEffect(ctx);
           await ctx.onebot.sendRecord(ctx.kind, ctx.chatId, buf);
           ctx.session.sent.push({ type: 'voice', text: '[语音]' + text.slice(0, 30), at: new Date().toLocaleTimeString('zh-CN', { hour12: false }) });
           ctx.emit('session-update', ctx.session.id);
@@ -2222,6 +2192,7 @@ export function buildToolDefs() {
     },
     {
       name: 'gpu_draw',
+      masterOnly: true,
       timeoutMs: 240000,
       description: '画图：把画面描述交给主人电脑上的显卡（ComfyUI + 千问 Qwen-Image）画出来并发到当前聊天。别人说"画一张/帮我画/来张图/画个表情包"时用它。prompt 写具体（主体+外观+环境+光线+风格）。需要主人电脑开着，通常 20~60 秒出图；若超过两分钟工具会说"还在画"，图好了会自动发出来。',
       parameters: {
@@ -2231,7 +2202,8 @@ export function buildToolDefs() {
           size: { type: 'string', description: '可选：1:1（默认）/ 3:4 / 4:3 / 16:9 / 9:16' },
           reference: { type: 'string', description: '参考图（可选）：别人发的图片消息的 #数字，或 http(s) 图片直链。给了就走图生图——保留参考图里的角色/画风，按 prompt 改姿势、换环境、换衣服。' },
           style: { type: 'string', description: '画风（可选）：anime=日系动漫 / realistic=写实摄影 / cinematic=电影感 / painterly=厚涂油画 / flat=扁平卡通。不给就按 prompt 自动判断' },
-          detail: { type: 'string', description: '细节档位（可选）：normal=常规 / high=更精细 / ultra=极致细节（步数更多、分辨率更高、更慢）。默认 high' }
+          detail: { type: 'string', description: '细节档位（可选）：normal=常规 / high=更精细 / ultra=极致细节（步数更多、分辨率更高、更慢）。默认 high' },
+          replyToMessageId: { type: ['integer', 'string'], description: '可选：要引用的本会话消息 id（聊天记录里的 #数字）' }
         },
         required: ['prompt']
       },
@@ -2346,27 +2318,22 @@ export function buildToolDefs() {
 
         const kind = ctx.kind;
         const chatId = ctx.chatId;
-        const replyMid = (() => {
-          if (args.replyToMessageId != null) return args.replyToMessageId;
-          if (!String(ctx.chatKey || '').startsWith('group:')) return null;
-          const trig = Array.isArray(ctx.session?.trigger) ? ctx.session.trigger : [];
-          const last = [...trig].reverse().find((m) => m && m.mid != null && !m.self);
-          return last ? last.mid : null;
-        })();
+        const replyMid = validateReplyId(ctx, args.replyToMessageId);
 
         try {
+          beginEffect(ctx);
           await submitDshTask(taskText, { taskName: 'draw-' + token.slice(-4) });
         } catch (e) {
           return err(`派活失败（主人电脑上的 DSH 没连上）：${e?.message ?? e}`);
         }
 
         // 等服务端出现图片（最多 120 秒，不阻塞太久）
-        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         const deadline = Date.now() + 120000;
         while (Date.now() < deadline) {
           if (fs.existsSync(remote)) {
             try {
               const buf = await fs.promises.readFile(remote);
+              beginEffect(ctx);
               await ctx.onebot.sendImageBuffer(kind, chatId, buf, { replyToMessageId: replyMid });
               ctx.session.sent.push({ type: 'image', text: '[画的图]', at: new Date().toLocaleTimeString('zh-CN', { hour12: false }) });
               ctx.emit('session-update', ctx.session.id);
@@ -2377,9 +2344,10 @@ export function buildToolDefs() {
               return err(`图好了但发送失败：${e?.message ?? e}`);
             }
           }
-          await sleep(3000);
+          await delay(3000, undefined, { signal: ctx.signal });
         }
 
+        ctx.signal?.throwIfAborted();
         // 还没好：挂后台轮询，图到了自己发
         pendingDraws.push({ remote, kind, chatId, replyMid, deadline: Date.now() + 8 * 60 * 1000, onebot: ctx.onebot, session: ctx.session, emit: ctx.emit });
         ensureDrawPoller();
@@ -2409,6 +2377,7 @@ export function buildToolDefs() {
           const dir = path.join(DATA_DIR, 'handover');
           await fs.promises.mkdir(dir, { recursive: true });
           const safe = String(ctx.chatKey || 'unknown').replace(/[^\w.-]+/g, '_');
+          beginEffect(ctx);
           await fs.promises.writeFile(path.join(dir, `${safe}.md`), content + '\n', 'utf8');
           return ok({ saved: true, chars: content.length, file: `${safe}.md` });
         } catch (error) {
@@ -2431,6 +2400,7 @@ export function buildToolDefs() {
       async execute(ctx, args) {
         const extra = {};
         if (args.target) extra.target = String(args.target).slice(0, 50);
+        beginEffect(ctx);
         const entry = ctx.memory.append(ctx.chatKey, String(args.category), String(args.content ?? ''), extra);
         return ok({ saved: true, entry });
       }
@@ -2459,6 +2429,7 @@ export function buildToolDefs() {
         required: ['category']
       },
       async execute(ctx, args) {
+        beginEffect(ctx);
         const removed = ctx.memory.remove(ctx.chatKey, String(args.category), { content: String(args.content ?? ''), target: String(args.target ?? '') });
         return ok({ removed });
       }
@@ -2558,30 +2529,6 @@ export function buildToolDefs() {
             });
           }
 
-          // 正文太薄：先让主人电脑上的 Chrome 渲染一遍（小黑盒/知乎/微博这类）
-          try {
-            const renderBase = String(process.env.RENDER_URL || 'http://127.0.0.1:9903').replace(/\/+$/, '');
-            const rr = await fetch(`${renderBase}/render`, {
-              method: 'POST',
-              headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({ url: result.url }),
-              signal: AbortSignal.timeout(75000)
-            });
-            if (rr.ok) {
-              const rd = await rr.json();
-              const rendered = String(rd?.text || '');
-              if (rd?.ok && rendered.length >= 200) {
-                return ok({
-                  url: result.url,
-                  statusCode: result.statusCode,
-                  format: 'rendered',
-                  title: rd.title || meta.title || undefined,
-                  truncated: rendered.length > 20000,
-                  content: rendered.slice(0, 20000)
-                });
-              }
-            }
-          } catch { /* 渲染服务不可用时走下面的提示 */ }
           // 正文太薄：多半是 JS 渲染（小黑盒/知乎/微博这类）
           const hint = [
             `这个页面正文只有 ${text.length} 个字符，基本可以判断是**需要 JS 渲染**的站点（或要求登录/反爬）。`,
@@ -2671,7 +2618,8 @@ export function buildToolDefs() {
           size: { type: 'string', description: '可选：3:4（832x1216，默认）/ 2:3（832x1216）/ 1:1（1024x1024）/ 16:9（1216x832）/ 4:3（1152x864）' },
           steps: { type: 'number', description: '可选：采样步数，默认 28（20~40）' },
           cfg: { type: 'number', description: '可选：提示词强度，默认 5.5（4~8）' },
-          seed: { type: 'number', description: '可选：随机种子，想让同一张图可复现就传' }
+          seed: { type: 'number', description: '可选：随机种子，想让同一张图可复现就传' },
+          replyToMessageId: { type: ['integer', 'string'], description: '可选：要引用的本会话消息 id（聊天记录里的 #数字）' }
         },
         required: ['prompt']
       },
@@ -2688,8 +2636,8 @@ export function buildToolDefs() {
           prompt,
           negative: args.negative ? String(args.negative) : undefined,
           width: dims[0], height: dims[1],
-          steps: Number(args.steps) || 28,
-          cfg: Number(args.cfg) || 5.5,
+          steps: Math.max(1, Math.min(50, Math.round(Number(args.steps) || 28))),
+          cfg: Math.max(1, Math.min(15, Number(args.cfg) || 5.5)),
           seed: Number(args.seed) || undefined,
           inline: true
         };
@@ -2699,7 +2647,7 @@ export function buildToolDefs() {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify(payload),
-            signal: AbortSignal.timeout(280000)
+            signal: ctx.signal ?? AbortSignal.timeout(280000)
           });
           json = await r.json();
         } catch (e) {
@@ -2710,13 +2658,10 @@ export function buildToolDefs() {
         }
         try {
           const buf = Buffer.from(json.b64, 'base64');
-          const replyMid = (() => {
-            if (!String(ctx.chatKey || '').startsWith('group:')) return null;
-            const trig = Array.isArray(ctx.session?.trigger) ? ctx.session.trigger : [];
-            const last = [...trig].reverse().find((m) => m && m.mid != null && !m.self);
-            return last ? last.mid : null;
-          })();
-          await ctx.onebot.sendImageBuffer(ctx.kind, ctx.chatId, buf, { replyToMessageId: replyMid });
+          beginEffect(ctx);
+          await ctx.onebot.sendImageBuffer(ctx.kind, ctx.chatId, buf, {
+            replyToMessageId: validateReplyId(ctx, args.replyToMessageId)
+          });
           ctx.session?.sent?.push?.({ type: 'image', text: '[画的图]', at: new Date().toLocaleTimeString('zh-CN', { hour12: false }) });
           ctx.emit?.('session-update', ctx.session?.id);
           return ok({
@@ -2859,9 +2804,10 @@ export function buildToolDefs() {
         } catch { /* 没有流水 */ }
 
         const dayList = [...byDay.entries()].sort((a, b) => (a[0] < b[0] ? 1 : -1)).slice(0, days);
-        const spentToday = today && String(today.dayKey) === new Date().toISOString().slice(0, 10)
+        const todayStr = todayKey();
+        const spentToday = today && String(today.dayKey) === todayStr
           ? Number(today.spent) || 0
-          : (byDay.get(new Date().toISOString().slice(0, 10)) || 0);
+          : (byDay.get(todayStr) || 0);
         const balance = liveBalance ?? (today ? Number(today.balance) : null);
         const cap = Number(getConfig().budget?.dailyCostYuan) || 0;
 
@@ -2909,6 +2855,7 @@ export function buildToolDefs() {
       async execute(ctx, args) {
         try {
           const { submitDshTask } = await import('./dsh-task.js');
+          beginEffect(ctx);
           const result = await submitDshTask(String(args.task ?? ''), {
             taskName: String(args.taskName || '')
           });
@@ -2928,7 +2875,7 @@ export function buildToolDefs() {
             submitted: true,
             sessionId: result.sessionId,
             workDir: result.workDir,
-            note: '任务已提交 DSH 后台执行。请立即回复 master「收到，已开工，DSH 正在做，完成后本鲸汇报」，然后正常结束本次处理。'
+            note: '任务已提交 DSH 后台执行。请立即回复 master「收到，已开工，做好了我再跟你说」，然后正常结束本次处理。'
           });
         } catch (error) {
           return err(`任务提交失败：${error?.message ?? error}`);
@@ -2957,7 +2904,8 @@ export function toOpenAiTools(defs) {
 /** 找到并执行一个工具调用。返回 { content, isError }，content 为 string 或 parts 数组。 */
 export async function executeTool(defs, ctx, name, argsJson) {
   const def = defs.find((d) => d.name === name);
-  if (!def) return { content: `错误：未知工具 ${name}`, isError: true };
+  if (!def) return err(`未知工具 ${name}`);
+  if (def.masterOnly && (!ctx.isMaster || ctx.kind !== 'private')) return err('该工具只允许在主人私聊中使用');
   let args = {};
   const raw = argsJson ?? '{}';
   try {
@@ -2965,22 +2913,24 @@ export async function executeTool(defs, ctx, name, argsJson) {
   } catch {
     return { content: `错误：工具 ${name} 的参数不是合法 JSON：${String(raw).slice(0, 200)}`, isError: true };
   }
-  // 统一超时：任何工具都不许无限挂住（2026-10-26 曾因某个 await 永久挂起，
-  // 把整个会话锁死 23 小时且不留日志）。单工具可用 timeoutMs 覆盖。
   const limitMs = Math.max(5000, Number(def.timeoutMs) || 180000);
-  let timer = null;
-  const timeout = new Promise((resolve) => {
-    timer = setTimeout(() => resolve({
-      content: `错误：工具 ${name} 超时（${Math.round(limitMs / 1000)} 秒未返回），已放弃本次调用`,
-      isError: true
-    }), limitMs);
-  });
+  const controller = new AbortController();
+  const signal = ctx.signal ? AbortSignal.any([ctx.signal, controller.signal]) : controller.signal;
+  let cancel;
+  const timer = setTimeout(() => controller.abort(new Error(`工具 ${name} 超时（${Math.round(limitMs / 1000)} 秒未返回）`)), limitMs);
   try {
-    return await Promise.race([def.execute(ctx, args ?? {}), timeout]);
+    signal.throwIfAborted();
+    const cancelled = new Promise((_, reject) => {
+      cancel = () => reject(signal.reason);
+      signal.addEventListener('abort', cancel, { once: true });
+    });
+    const toolContext = { ...ctx, signal };
+    return await Promise.race([def.execute(toolContext, args ?? {}), cancelled]);
   } catch (error) {
-    return { content: `错误：${error?.message ?? error}`, isError: true };
+    return err(error?.message ?? error);
   } finally {
-    if (timer) clearTimeout(timer);
+    clearTimeout(timer);
+    if (cancel) signal.removeEventListener('abort', cancel);
   }
 }
 

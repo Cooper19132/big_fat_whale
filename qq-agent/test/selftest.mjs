@@ -252,6 +252,11 @@ refs:
     allow: { groups: ['456'], private: ['777'] },
     deny: { groups: [], private: [] },
     allowAllWhenEmpty: false,
+    groupOnlyAt: false,
+    groupAutoReplyProbability: 1,
+    groupAutoReplyMinGapMs: 0,
+    groupAutoReplyDailyCap: 0,
+    quietHours: { enabled: false },
     wakeDelayMs: 300,
     drainDelayMs: 200,
     maxConcurrentRuns: 2,
@@ -378,21 +383,28 @@ refs:
   onebotWs.push({
     post_type: 'message', message_type: 'group', group_id: 456, user_id: 113, self_id: 888,
     message_id: 9003, time: Math.floor(Date.now() / 1000),
-    sender: { user_id: 113, card: '王五', nickname: '王五' },
+    sender: { user_id: 113, card: '张三', nickname: '王五' },
     message: [
       { type: 'reply', data: { id: 9001 } },
-      { type: 'text', data: { text: '张三说的对' } }
+      { type: 'at', data: { qq: 112 } },
+      { type: 'text', data: { text: ' 张三说的对' } }
     ]
   });
-  await waitSessionDone('张三说的对');
+  const replySession = await waitSessionDone('张三说的对');
   await waitFor(() => onebotHttp.state.sends.length >= 3, 5000, '引用场景的发送');
   const send3 = onebotHttp.state.sends[2];
   assert.strictEqual(send3.body.message[0].type, 'reply', '第一条带 reply 段');
   assert.strictEqual(send3.body.message[0].data.id, '9001');
   assert.strictEqual(send3.body.message[1].data.text, '收到');
   const replyRunReq = llm.state.requests.at(-2);
-  assert.ok(replyRunReq.messages[1].content.includes('[引用 被引用者：被引用的原话]'), '引用原文被解析进上下文');
-  pass('引用解析与 reply 段发送正确');
+  const replyLine = replyRunReq.messages[1].content.split('\n').find(line => line.includes('#9003 '));
+  assert.match(replyLine, /#9003 张三〔QQ 113〕〔@QQ 112；引用 #9001 张三〔QQ 111〕：在吗？〕/u);
+  assert.doesNotMatch(replyLine, /@我/u);
+  assert.deepStrictEqual(replySession.trigger[0].mentionIds, ['112']);
+  assert.deepStrictEqual(replySession.trigger[0].reply, {
+    mid: '9001', sender: '张三', senderId: '111', text: '在吗？'
+  });
+  pass('引用保留原作者和消息号，发件人、被点到的人和被引用的人各自可追溯');
 
   // ── 场景 5：记忆跨运行持久（无状态但记忆保留） ──
   llm.state.script.push(
@@ -458,15 +470,15 @@ refs:
   });
 
   // ── 场景 8：暂停开关 + 手动唤醒 ──
-  await fetch(`http://127.0.0.1:${cfg.server.port}/api/pause`, { method: 'POST', body: JSON.stringify({ paused: true }) });
+  await fetch(`http://127.0.0.1:${cfg.server.port}/api/pause`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ paused: true }) });
   const callsBeforePause = llm.state.requests.length;
   pushGroupMsg(111, '张三', '暂停期间的消息', 9008);
   await sleep(900);
   assert.strictEqual(llm.state.requests.length, callsBeforePause, '暂停期间不触发运行');
   assert.ok(app.store.getChatMeta('group:456').unread >= 1, '暂停期间消息仍入档为未读');
-  await fetch(`http://127.0.0.1:${cfg.server.port}/api/pause`, { method: 'POST', body: JSON.stringify({ paused: false }) });
+  await fetch(`http://127.0.0.1:${cfg.server.port}/api/pause`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ paused: false }) });
   llm.state.script.push({ content: '（恢复后检查一遍，不用回）' }); // 显式脚本，保证后续索引不漂移
-  await fetch(`http://127.0.0.1:${cfg.server.port}/api/chats/group_456/wake`, { method: 'POST', body: '{}' });
+  await fetch(`http://127.0.0.1:${cfg.server.port}/api/chats/group_456/wake`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
   await waitSessionDone('暂停期间的消息');
   pass('暂停/恢复 + 手动唤醒（暂停期间消息积压为未读）');
 
@@ -659,9 +671,9 @@ refs:
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ budget: { dailyCostYuan: 0 } })
   });
-  await fetch(`http://127.0.0.1:${cfg.server.port}/api/pause`, { method: 'POST', body: JSON.stringify({ paused: false }) });
+  await fetch(`http://127.0.0.1:${cfg.server.port}/api/pause`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ paused: false }) });
   llm.state.script.push({ content: '（预算恢复检查）' });
-  await fetch(`http://127.0.0.1:${cfg.server.port}/api/chats/group_456/wake`, { method: 'POST', body: '{}' });
+  await fetch(`http://127.0.0.1:${cfg.server.port}/api/chats/group_456/wake`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
   await waitSessionDone('预算测试');
   pass('预算保险丝：超限自动暂停 → 解除后恢复运行');
 
@@ -689,7 +701,7 @@ refs:
   const provRes = await (await fetch(`http://127.0.0.1:${cfg.server.port}/api/providers`)).json();
   assert.strictEqual(provRes.providers.length, 2, `应存在 2 个手动添加的提供商（实际 ${provRes.providers.length}）`);
   const a6 = provRes.providers.find((p) => p.baseURL === 'https://api.a6api.com/v1');
-  assert.ok(a6 && a6.hasKey && a6.apiKey === 'cred-a6api-key', '手动添加的提供商保存了密钥');
+  assert.ok(a6 && a6.hasKey && !a6.apiKey, '手动添加的提供商保存了密钥且接口隐藏它');
   assert.ok(a6.models.includes('glm-5.3-flash'), '模型列表完整');
   const local = provRes.providers.find((p) => p.baseURL === 'http://127.0.0.1:8787/v1');
   assert.ok(local && local.models.includes('hy4-preview'), '本地网关模型已添加');
@@ -788,7 +800,7 @@ refs:
   const visionProv = (await (await fetch(`http://127.0.0.1:${cfg.server.port}/api/providers`)).json())
     .providers.find((p) => p.baseURL === `http://127.0.0.1:${PORTS.llm}/v1`);
   await fetch(`http://127.0.0.1:${cfg.server.port}/api/vision/scan`, {
-    method: 'POST', body: JSON.stringify({ providerIds: [visionProv.id] })
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ providerIds: [visionProv.id] })
   });
   let visionRes = null;
   for (let i = 0; i < 40; i++) {
@@ -804,7 +816,7 @@ refs:
 
   // 切到无视觉模型：请求里不应再有看图工具
   await fetch(`http://127.0.0.1:${cfg.server.port}/api/config`, {
-    method: 'POST',
+    method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ api: { provider: visionProv.id, model: 'vision-no-model', baseUrl: `http://127.0.0.1:${PORTS.llm}/v1`, apiKey: 'cred-visiontest-key' } })
   });
   llm.state.script.push({ content: '（安静）' });
@@ -815,7 +827,7 @@ refs:
 
   // 切到视觉模型：看图工具恢复
   await fetch(`http://127.0.0.1:${cfg.server.port}/api/config`, {
-    method: 'POST',
+    method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ api: { provider: visionProv.id, model: 'vision-ok-model' } })
   });
   llm.state.script.push({ content: '（安静2）' });

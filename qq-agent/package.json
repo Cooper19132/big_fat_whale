@@ -6,22 +6,23 @@
   "type": "module",
   "main": "electron/main.js",
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=20.3.0"
   },
   "scripts": {
     "start": "electron .",
     "server": "node src/server.js",
     "lint:account": "node test/lint-account-check.mjs",
-    "test": "node test/lint-account-check.mjs && node test/selftest.mjs",
-    "test:prompt": "node test/test-prompt.mjs"
+    "test": "node --test test/*.test.mjs && node test/lint-account-check.mjs && node test/test-prompt.mjs && node test/selftest.mjs",
+    "test:prompt": "node test/test-prompt.mjs",
+    "test:compat": "node ../tools/compat-test.mjs"
   },
   "dependencies": {
     "js-yaml": "^5.4.1",
     "qrcode": "^1.5.4",
-    "undici": "^6.28.0",
+    "undici": "^6.29.1",
     "ws": "^8.18.0"
   },
   "devDependencies": {
-    "electron": "^33.2.0"
+    "electron": "^45.5.0"
   }
 }

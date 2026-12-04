@@ -233,7 +233,7 @@ export class OneBotClient {
     const segments = [];
     if (replyToMessageId !== undefined && replyToMessageId !== null && String(replyToMessageId).trim() !== '') {
       const rid = String(replyToMessageId).trim();
-      if (!/^-?[1-9]d*$/.test(rid)) throw new Error('replyToMessageId 必须是非零整数');
+      if (!/^-?[1-9]\d*$/.test(rid)) throw new Error('replyToMessageId 必须是非零整数');
       segments.push({ type: 'reply', data: { id: rid } });
     }
     if (atUserId !== undefined && atUserId !== null && String(atUserId).trim() !== '') {

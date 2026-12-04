@@ -4,7 +4,8 @@
 // - Markdown → 纯文本、QQ 硬长度切分、CQ 转义
 // - 发出的每一条记进 ChatStore（self=true，供下一次运行当"自己的发言"）
 import { getConfig } from './config.js';
-import { sleep, randInt, createSendChain, escapeCqText, formatClockTime } from './util.js';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { randInt, createSendChain, escapeCqText, formatClockTime } from './util.js';
 import { mdToPlain, splitForQQ } from './md-to-plain.js';
 
 export class SendQueue {
@@ -86,10 +87,12 @@ export class SendQueue {
           .replace(/\s{2,}/g, ' ')
           .trim();
       }
-      // 清洗后如果只剩标点/箭头之类的残渣，宁可不发，也别把代码糊到群里
-      if (!plain || !/[\u4e00-\u9fffA-Za-z0-9]/.test(plain) || plain.length < 2) continue;
-      // DSML 清洗后只剩碎渣（比如一个 "10"）：整条丢掉
-      if (hadDsml && plain.length < 6) continue;
+      // 清洗后若只剩残渣才丢弃；正常单字与短回应（如「？」「草」「嗯」「6」）必须放行
+      const hadXml = /<\/?[a-zA-Z][^>]*>|<\/?(?:parameter|invoke|tool_calls|function_calls|search_attempts)>/i.test(String(m ?? ''));
+      if (!plain) continue;
+      if (hadDsml && (!/[\u4e00-\u9fffA-Za-z0-9]/.test(plain) || plain.length < 6)) continue;
+      if (hadXml && (!/[\u4e00-\u9fffA-Za-z0-9]/.test(plain) || plain.length < 2)) continue;
+      if (!/[\u4e00-\u9fffA-Za-z0-9?？!！~～…]/.test(plain)) continue;
       if (hardSplitAt > 0 && plain.length > hardSplitAt) parts.push(...splitForQQ(plain, hardSplitAt));
       else parts.push(plain);
     }
@@ -102,8 +105,11 @@ export class SendQueue {
       const isLast = i === parts.length - 1;
       const gap = this.#gap(text, isLast);
       promises.push(chain(async () => {
+        options.signal?.throwIfAborted();
         this.#checkRate(chatKey);
-        if (gap > 0) await sleep(gap);
+        if (gap > 0) await sleep(gap, undefined, { signal: options.signal });
+        options.signal?.throwIfAborted();
+        options.onAttempt?.();
         const data = await this.onebot.sendText(kind, id, text, {
           replyToMessageId: i === 0 ? options.replyToMessageId : null, // 引用挂在第一条上：回的就是那条
           atUserId: i === 0 ? options.atUserId : null
@@ -129,10 +135,12 @@ export class SendQueue {
   }
 
   /** 上传文件到当前会话（产物交付用）。 */
-  sendFile(chatKey, filePath, fileName) {
+  sendFile(chatKey, filePath, fileName, options = {}) {
     const [kind, id] = String(chatKey).split(':');
     const chain = this.#chain(chatKey);
     return chain(async () => {
+      options.signal?.throwIfAborted();
+      options.onAttempt?.();
       const data = await this.onebot.sendFile(kind, id, filePath, fileName);
       const ts = Date.now();
       this.store.appendSelf(chatKey, { text: `[文件:${fileName || String(filePath).split('/').pop()}]`, ts });
@@ -141,19 +149,22 @@ export class SendQueue {
     });
   }
 
-  /** 发送一张任意图片（独立气泡，URL 或本地路径）。 */
-  sendImage(chatKey, imageUrl, options = {}) {
+  /** 发送已读取并校验的图片字节。 */
+  sendImage(chatKey, buffer, options = {}) {
     const [kind, id] = String(chatKey).split(':');
     const chain = this.#chain(chatKey);
     return chain(async () => {
+      options.signal?.throwIfAborted();
       this.#checkRate(chatKey);
-      await sleep(randInt(500, 1200));
-      const data = await this.onebot.sendImage(kind, id, imageUrl, {
+      await sleep(randInt(500, 1200), undefined, { signal: options.signal });
+      options.signal?.throwIfAborted();
+      options.onAttempt?.();
+      const data = await this.onebot.sendImageBuffer(kind, id, buffer, {
         replyToMessageId: options.replyToMessageId ?? null,
         atUserId: options.atUserId ?? null
       });
       const ts = Date.now();
-      this.store.appendSelf(chatKey, { text: `[图片:${String(imageUrl).split('/').pop().slice(0, 60)}]`, ts });
+      this.store.appendSelf(chatKey, { text: '[图片]', ts });
       this.onSent?.({ chatKey, text: '[图片]', messageId: data?.message_id ?? null });
       return { message_id: data?.message_id ?? null };
     });
@@ -164,12 +175,15 @@ export class SendQueue {
     const [kind, id] = String(chatKey).split(':');
     const chain = this.#chain(chatKey);
     return chain(async () => {
+      options.signal?.throwIfAborted();
       this.#checkRate(chatKey);
-      await sleep(randInt(600, 1500)); // 发表情前真人式的短暂停顿
-      const data = await this.onebot.sendSticker(kind, id, sticker.url, {
-        replyToMessageId: options.replyToMessageId ?? null,
-        atUserId: options.atUserId ?? null
-      });
+      await sleep(randInt(600, 1500), undefined, { signal: options.signal });
+      options.signal?.throwIfAborted();
+      options.onAttempt?.();
+      const imageOptions = { replyToMessageId: options.replyToMessageId, atUserId: options.atUserId };
+      const data = options.buffer
+        ? await this.onebot.sendImageBuffer(kind, id, options.buffer, imageOptions)
+        : await this.onebot.sendSticker(kind, id, sticker.url, imageOptions);
       const ts = Date.now();
       this.store.appendSelf(chatKey, { text: `[表情包:${sticker.desc || sticker.localNote || sticker.id}]`, ts });
       this.onSent?.({ chatKey, text: `[表情包]`, messageId: data?.message_id ?? null, sticker: sticker.id });
@@ -178,11 +192,13 @@ export class SendQueue {
   }
 
   /** 拍一拍。发送成功后留档（self 记录），否则下一次运行不知道自己拍过。 */
-  poke(chatKey, targetUserId) {
+  poke(chatKey, targetUserId, options = {}) {
     const [kind, id] = String(chatKey).split(':');
     const chain = this.#chain(chatKey);
     return chain(async () => {
-      await sleep(randInt(300, 900));
+      await sleep(randInt(300, 900), undefined, { signal: options.signal });
+      options.signal?.throwIfAborted();
+      options.onAttempt?.();
       const data = await this.onebot.sendPoke(kind, id, targetUserId);
       const ts = Date.now();
       const target = kind === 'group' && targetUserId != null ? ` ${targetUserId}` : '对方';

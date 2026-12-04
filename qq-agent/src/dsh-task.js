@@ -13,7 +13,30 @@ import { getConfig as getAgentConfig } from './config.js';
 const DSH_BASE = process.env.DSH_BASE_URL || 'http://127.0.0.1:3080';
 // 部署目录不固定（历史上是 /root/qq-agent-v2），跟着项目根走，换机器/换路径都不用改代码。
 const WORK_ROOT = process.env.QQ_AGENT_WORK_ROOT || path.join(ROOT, 'dsh-work');
-const WORKSPACE_DIR = path.join(ROOT, 'workspace');
+const OUTPUT_ROOT = path.join(WORK_ROOT, '.outputs');
+const TASK_DIR_NAME = /^\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d_[a-f0-9-]{36}_[^/\\]+$/;
+
+export function isManagedDshOutputDirectory(workDir) {
+  if (!workDir) return false;
+  try {
+    const target = path.resolve(workDir);
+    if (path.dirname(target) !== path.resolve(OUTPUT_ROOT) || !TASK_DIR_NAME.test(path.basename(target))) return false;
+    return fs.lstatSync(target).isDirectory() &&
+      path.dirname(fs.realpathSync(target)) === fs.realpathSync(OUTPUT_ROOT);
+  } catch {
+    return false;
+  }
+}
+
+export function resolveDshOutputFile(workDir, fileName) {
+  if (typeof fileName !== 'string' || path.basename(fileName) !== fileName || !isManagedDshOutputDirectory(workDir)) return null;
+  const target = path.join(workDir, fileName);
+  try {
+    return fs.lstatSync(target).isFile() ? fs.realpathSync(target) : null;
+  } catch {
+    return null;
+  }
+}
 
 // ── DSH 会话 Cookie（离线铸造）────────────────────────────────────────────
 const DSH_SECRET_FILE = process.env.DSH_SECRET_FILE || path.join(ROOT, 'data', 'dsh-secret.b64');
@@ -136,8 +159,7 @@ function safeDirName(name) {
  *  现在：所有任务共用 WORK_ROOT，靠「任务标题」区分；每次提交在 WORK_ROOT/.tasks/ 里
  *  记一条任务记录，产物直接落在 WORK_ROOT（DSH 侧自会按需建子文件）。
  *  ⚠️ 不再 rmSync 整个目录——那会删掉别的任务的产物。 */
-/** 带重试的 RPC：DSH 高负载时单次调用容易超时，
- *  但"超时"不等于失败（请求可能已生效），因此重试是安全的（这些接口都幂等）。 */
+/** 在上游支持幂等的调用中重试暂时网络错误。 */
 async function rpcRetry(method, payload, { tries = 3, timeoutMs = 60000 } = {}) {
   let lastErr = null;
   for (let i = 1; i <= tries; i++) {
@@ -152,20 +174,20 @@ async function rpcRetry(method, payload, { tries = 3, timeoutMs = 60000 } = {}) 
 }
 
 export async function submitDshTask(taskText, { taskName = '', preset = '' } = {}) {
-  const name = safeDirName(taskName || taskText.slice(0, 24));
-  const workDir = WORK_ROOT;                       // ← 统一目录
+  const name = safeDirName(taskName || taskText.slice(0, 24)) || 'task';
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  const taskId = `${stamp}_${crypto.randomUUID()}_${name}`;
+  const workDir = path.join(OUTPUT_ROOT, taskId);
   fs.mkdirSync(workDir, { recursive: true });
   // DSH 可能跑在另一台机器上（反向隧道场景）：它看到的路径必须是**它自己那边**的
   // 绝对路径。优先级：config.dsh.workDir > 环境变量 > 本地 WORK_ROOT。
   const dshWorkDir = String(
-    getAgentConfig().dsh?.workDir || process.env.DSH_TASK_WORKDIR || workDir
+    getAgentConfig().dsh?.workDir || process.env.DSH_TASK_WORKDIR || WORK_ROOT
   ).trim();
 
   // 任务档案：记录本次任务（标题用于区分，不再用作目录名）
-  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-  const taskId = `${stamp}_${name}`;
   try {
-    const tasksDir = path.join(workDir, '.tasks');
+    const tasksDir = path.join(WORK_ROOT, '.tasks');
     fs.mkdirSync(tasksDir, { recursive: true });
     fs.writeFileSync(path.join(tasksDir, taskId + '.json'), JSON.stringify({
       taskId, name, taskText: String(taskText).slice(0, 4000), submittedAt: Date.now()
@@ -180,7 +202,8 @@ export async function submitDshTask(taskText, { taskName = '', preset = '' } = {
   const params = { workspaceId };
   if (preset) params.agentPreset = preset;
   if (name) params.title = String(name).slice(0, 60);
-  const sess = await rpcRetry('session.create', params, { tries: 3 });
+  // 会话创建没有幂等键。失去响应后交由调用方检查，避免创建多条会话。
+  const sess = await rpc('session.create', params);
   const sessionId = sess?.sessionId;
   if (!sessionId) throw new Error('session.create 未返回 sessionId');
   // 3. 提交任务（queue 模式异步执行）
@@ -189,13 +212,12 @@ export async function submitDshTask(taskText, { taskName = '', preset = '' } = {
 ${taskText}
 
 要求：
-1. 产物写在当前工作目录（统一目录，注意不要覆盖其他任务的既有文件；
-   如需独立空间可自建子目录，子目录名建议带本次任务名：${name}）
+1. 所有产物写入当前工作区的 .outputs/${taskId}/，该目录专用于本任务
 2. 完成后在回复里明确说「任务完成」并列出产物文件
 3. 不要改动服务器系统配置（/etc、服务、DSH 配置等）
 4. 如果任务无法完成，说明原因`;
   const accepted = await rpcRetry('session.prompt', {
-    sessionId, mode: 'queue',
+    sessionId, mode: 'queue', requestId: crypto.randomUUID(),
     content: [{ type: 'text', text: promptText }]
   }, { tries: 3, timeoutMs: 90000 });
   return { sessionId, workDir, workspaceId, taskId, accepted: !!accepted?.accepted };
@@ -250,12 +272,14 @@ export async function pollDshTask(sessionId, workDir, { timeoutMs = 10 * 60 * 10
   const start = Date.now();
   const snapshot = () => {
     try {
+      if (!isManagedDshOutputDirectory(workDir)) return [];
       const items = fs.readdirSync(workDir, { withFileTypes: true });
       const files = [];
       for (const it of items) {
         const p = path.join(workDir, it.name);
         let st;
-        try { st = fs.statSync(p); } catch { continue; }
+        try { st = fs.lstatSync(p); } catch { continue; }
+        if (!st.isFile() && !st.isDirectory()) continue;
         if (it.isDirectory()) {
           let inner = 0;
           try { inner = fs.readdirSync(p).length; } catch {}
@@ -351,72 +375,28 @@ export function persistArtifact(srcPath) {
 
 /** 登记一个已完成的产物目录（开始计时）。持续性产物直接转入永久区。 */
 export function markTaskCompleted(workDir) {
-  try {
-    if (!workDir || !workDir.startsWith(WORK_ROOT)) return;
-    // ⚠️ 绝不能登记 WORK_ROOT 本身：统一工作目录后所有任务的 workDir 都是它，
-    //    一旦登记，24 小时后会把整个 dsh-work 删掉（灾难性）。
-    const norm = path.resolve(workDir);
-    if (norm === path.resolve(WORK_ROOT)) return;
-    if (norm === path.resolve(PERSIST_DIR) || norm.startsWith(path.resolve(PERSIST_DIR) + path.sep)) return;
-    // 持续性依赖（部署件/脚本/数据）→ 永久保留，不参与清理
-    if (isPersistentArtifact(path.basename(workDir))) {
-      const moved = persistArtifact(workDir);
-      if (moved) { completedTasks.set(moved, Date.now()); return; }
-    }
-    completedTasks.set(workDir, Date.now());
-  } catch { /* 忽略 */ }
+  if (isManagedDshOutputDirectory(workDir)) completedTasks.set(path.resolve(workDir), Date.now());
 }
 
-// 需要 TTL 清理的根目录
-const TTL_ROOTS = [
-  WORK_ROOT,                                 // DSH 任务产物
-  WORKSPACE_DIR,                             // 本地工作文件
-  '/var/www/ai-tools/static'                 // 部署到域名的静态资源（只清 qqagent_ 前缀）
-];
-const DEPLOY_PREFIX = 'qqagent_';
-
-function isTtlCandidate(root, name) {
-  if (name === '.persist' || name === '.tasks' || name.startsWith('_')) return false;  // 系统目录不清理
-  if (root === '/var/www/ai-tools/static') return name.startsWith(DEPLOY_PREFIX);
-  return true;
-}
-
-/** 清理过期产物。持续性产物、永久区、系统文件一律不动。 */
+/** 仅清理由本客户端创建的任务产物目录。共享工作区旧文件保留。 */
 export function cleanupExpiredProducts(now = Date.now()) {
   const removed = [];
-  // 1. 到期且非持续性的已登记产物
-  for (const [dir, completedAt] of [...completedTasks]) {
-    if (now - completedAt > PRODUCT_TTL_MS) {
-      // 双保险：即便登记了，只要看起来是持续性依赖就不删
-      if (isPersistentArtifact(path.basename(dir)) || dir.startsWith(PERSIST_DIR)) continue;
-      try { fs.rmSync(dir, { recursive: true, force: true }); removed.push(dir); } catch {}
-      completedTasks.delete(dir);
-    }
-  }
-  // 2. 兜底扫描
-  for (const root of TTL_ROOTS) {
+  let names;
+  try { names = fs.readdirSync(OUTPUT_ROOT); } catch { return removed; }
+  const pending = new Set([...pendingDshTasks.values()].filter((entry) => !entry.reported)
+    .map((entry) => path.resolve(String(entry.workDir || ''))));
+  for (const name of names) {
+    const directory = path.resolve(OUTPUT_ROOT, name);
+    if (pending.has(directory) || !isManagedDshOutputDirectory(directory)) continue;
     try {
-      if (!fs.existsSync(root)) continue;
-      for (const name of fs.readdirSync(root)) {
-        if (!isTtlCandidate(root, name)) continue;
-        if (isPersistentArtifact(name)) continue;        // 持续性依赖不清理
-        const p = path.join(root, name);
-        // 保护：永不删除根目录本身或其永久保留区
-        if (path.resolve(p) === path.resolve(root)) continue;
-        if (path.resolve(p) === path.resolve(PERSIST_DIR)) continue;
-        let st;
-        try { st = fs.statSync(p); } catch { continue; }
-        if (st.isDirectory() && now - st.mtimeMs > PRODUCT_TTL_MS) {
-          const isPending = [...pendingDshTasks.values()].some((e) => e.workDir === p);
-          if (!isPending) {
-            try { fs.rmSync(p, { recursive: true, force: true }); removed.push(p + ' (24h到期)'); } catch {}
-          }
-        } else if (!st.isDirectory() && now - st.mtimeMs > PRODUCT_TTL_MS && !st.isSymbolicLink()) {
-          if (isPersistentArtifact(name)) continue;
-          try { fs.unlinkSync(p); removed.push(p + ' (24h到期)'); } catch {}
-        }
-      }
-    } catch {}
+      const completed = completedTasks.get(directory) ?? fs.statSync(directory).mtimeMs;
+      if (now - completed <= PRODUCT_TTL_MS) continue;
+      const children = fs.readdirSync(directory, { recursive: true });
+      if (isPersistentArtifact(name) || children.some(isPersistentArtifact)) continue;
+      fs.rmSync(directory, { recursive: true });
+      completedTasks.delete(directory);
+      removed.push(directory);
+    } catch { /* 本轮保留，稍后重试 */ }
   }
   return removed;
 }
@@ -429,8 +409,7 @@ function loadPending() {
     const obj = JSON.parse(raw);
     const map = new Map();
     for (const [k, v] of Object.entries(obj || {})) {
-      // 只恢复 24 小时内的（更早的没必要再汇报，产物也早被清理）
-      if (v && typeof v === 'object' && Date.now() - (v.submittedAt || 0) < 24 * 3600 * 1000) {
+      if (v && typeof v === 'object' && !v.reported) {
         map.set(k, v);
       }
     }

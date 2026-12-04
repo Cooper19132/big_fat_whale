@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { DATA_DIR, getConfig } from './config.js';
+import { safeFetchBinary } from './safe-fetch.js';
 import { loadStickerStore, saveStickerStore, nowIso } from './stickers.js';
 
 const STICKER_DIR = path.join(DATA_DIR, 'stickers');
@@ -61,7 +62,9 @@ export function saveState(state) {
       keys.sort((a, b) => (state.seen[a] || 0) - (state.seen[b] || 0));
       for (const k of keys.slice(0, keys.length - 4000)) delete state.seen[k];
     }
-    fs.writeFileSync(STATE_FILE, JSON.stringify(state), 'utf8');
+    const temporary = `${STATE_FILE}.${process.pid}.tmp`;
+    fs.writeFileSync(temporary, JSON.stringify(state), 'utf8');
+    fs.renameSync(temporary, STATE_FILE);
   } catch { /* 记账失败不影响主流程 */ }
 }
 
@@ -80,16 +83,6 @@ export function isStickerMedia(media) {
   const summary = String(media.summary || '');
   if (/动画表情|表情|贴纸|meme/i.test(summary)) return true;
   return false;
-}
-
-async function downloadBuffer(url, timeoutMs) {
-  const res = await fetch(url, {
-    headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'image/*,*/*' },
-    signal: AbortSignal.timeout(timeoutMs)
-  });
-  if (!res.ok) throw new Error(`下载失败 HTTP ${res.status}`);
-  const buf = Buffer.from(await res.arrayBuffer());
-  return buf;
 }
 
 function hashOf(buffer) {
@@ -133,6 +126,21 @@ export async function autoCollectIncoming({ chatKey, media, senderId = '', sende
       .slice(0, cfg.maxPerMessage);
     if (!candidates.length) return out;
 
+    const downloaded = [];
+    for (const mediaItem of candidates) {
+      try {
+        const { buffer } = await safeFetchBinary(mediaItem.url, {
+          maxBytes: cfg.maxBytes,
+          signal: AbortSignal.timeout(cfg.timeoutMs)
+        });
+        downloaded.push(buffer);
+      } catch (error) {
+        out.skipped.push(`download:${String(error?.message ?? error).slice(0, 60)}`);
+      }
+    }
+    if (!downloaded.length) return out;
+
+    // Read the latest index after the network awaits. Update disk in one synchronous section.
     const state = loadState();
     const today = dayKey();
     if (state.day !== today) { state.day = today; state.perChat = {}; }
@@ -143,17 +151,10 @@ export async function autoCollectIncoming({ chatKey, media, senderId = '', sende
     const known = new Set(entries.map((e) => e.id));
     const hashSet = new Set(entries.map((e) => String(e.hash || '')).filter(Boolean));
 
-    for (const mediaItem of candidates) {
+    for (const buf of downloaded) {
       if (cfg.perChatDailyCap > 0 && chatStat.count >= cfg.perChatDailyCap) {
         out.skipped.push('per-chat-cap');
         break;
-      }
-      let buf;
-      try {
-        buf = await downloadBuffer(mediaItem.url, cfg.timeoutMs);
-      } catch (error) {
-        out.skipped.push(`download:${String(error?.message ?? error).slice(0, 60)}`);
-        continue;
       }
       if (buf.length < cfg.minBytes) { out.skipped.push('too-small'); continue; }
       if (buf.length > cfg.maxBytes) { out.skipped.push('too-large'); continue; }

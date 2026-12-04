@@ -30,6 +30,12 @@
       <div class="loading-sub" id="loading-status">正在启动 SnowLuma 与 OneBot 服务，请稍候…</div>
       <div class="loading-spinner"></div>
       <pre class="loading-logs" id="loading-logs"></pre>
+      <form id="console-login" hidden>
+        <label for="console-token">控制台令牌</label>
+        <input id="console-token" type="password" autocomplete="current-password" required />
+        <button class="btn btn-primary">登录</button>
+        <p id="console-login-error" role="status"></p>
+      </form>
     </div>
   </div>
 
