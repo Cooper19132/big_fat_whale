@@ -435,6 +435,14 @@ function renderSessionDetail(s) {
           <span class="muted">→ ${item.toolImages.count} 张图片已作为图像输入注入模型</span></div>
         </div>`);
     } else if (item.role === 'assistant') {
+      const reasoning = typeof item.reasoning_content === 'string' ? item.reasoning_content.trim() : '';
+      if (reasoning) {
+        html.push(`
+          <details class="collapsible">
+            <summary>深度思考（${reasoning.length} 字）</summary>
+            <div class="coll-body">${esc(reasoning)}</div>
+          </details>`);
+      }
       const text = typeof item.content === 'string' ? item.content : '';
       if (item.tool_calls && item.tool_calls.length && !text.trim()) continue; // 纯工具调用轮，卡片已展示
       html.push(`
@@ -1510,6 +1518,8 @@ function renderApiSection(c) {
     <div class="checkbox-row"><input type="checkbox" id="cfg-vision" ${c.api.vision !== false ? 'checked' : ''} />
       <label for="cfg-vision">图片输入（关闭则移除看图工具，模型只会看到 [图片] 占位符）</label>
       <span id="vision-switch-hint" class="muted" style="font-size:12px;align-self:center"></span></div>
+    <div class="checkbox-row"><input type="checkbox" id="cfg-thinking" ${c.api.thinking ? 'checked' : ''} />
+      <label for="cfg-thinking">深度思考（开启后向模型发送 thinking 开关；不支持该参数的端点会自动回退）</label></div>
     <div class="checkbox-row"><input type="checkbox" id="cfg-websearch" ${c.webSearch?.enabled !== false ? 'checked' : ''} />
       <label for="cfg-websearch">联网搜索：启用 web_search / web_fetch 工具</label></div>
     <div class="field"><label>搜索引擎</label>
@@ -2477,6 +2487,7 @@ async function saveConfig({ quiet = false } = {}) {
   if (sec === 'api') {
     patch.api = {
       vision: chk('#cfg-vision', c.api.vision !== false),
+      thinking: chk('#cfg-thinking', Boolean(c.api.thinking)),
       temperature: Number(val('#cfg-temperature', c.api.temperature)),
       maxRounds: Number(val('#cfg-maxrounds', c.api.maxRounds)) || 12
     };

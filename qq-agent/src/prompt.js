@@ -408,14 +408,17 @@ function formatEntry(m, { withId = true, group = false, selfId = '' } = {}) {
   const who = m.self ? '我' : tag + (m.senderName || m.senderId || '未知') + identity;
   const hasMid = m.mid !== null && m.mid !== undefined && String(m.mid) !== '';
   const idPrefix = withId && hasMid ? `#${m.mid} ` : '';
+  const mentionNames = m.mentionNames && typeof m.mentionNames === 'object' ? m.mentionNames : {};
   const references = (m.mentionIds || []).map((id) => {
     if (id === 'all') return '@全体成员';
-    return id === selfId ? '@我' : `@QQ ${id}`;
+    if (id === selfId) return '@我';
+    const name = mentionNames[String(id)];
+    return name ? `@${name}〔QQ ${id}〕` : `@QQ ${id}`;
   });
   const reply = m.reply;
   if (reply) {
     const quotedAuthor = reply.senderId && reply.senderId === selfId ? '我'
-      : reply.senderId ? `${reply.sender || ''}〔QQ ${reply.senderId}〕` : reply.sender;
+      : reply.senderId ? `${reply.sender || ''}〔QQ ${reply.senderId}〕` : (reply.sender || '原消息作者未知');
     const target = [reply.mid ? `#${reply.mid}` : '', quotedAuthor].filter(Boolean).join(' ');
     const detail = [target, reply.text].filter(Boolean).join('：').replace(/\s*\r?\n\s*/g, ' ');
     if (detail) references.push(`引用 ${detail}`);
@@ -512,18 +515,25 @@ export function recentTics(store, chatKey, { limit = 60 } = {}) {
   } catch { return []; }
 }
 
+function stripNonSpokenForAlias(text) {
+  return String(text || '')
+    .replace(/\[合并转发内容\][\s\S]*/g, '')
+    .replace(/\[卡片\][^\n]*/g, '')
+    .replace(/\[文件：[^\]]*\]/g, '')
+    .replace(/https?:\/\/\S+/gi, '')
+    .trim();
+}
+
 function triggerLabels(entry, ctx) {
   const labels = [];
   const text = String(entry?.text ?? '');
-  const lower = text.toLowerCase();
-  const botName = String((ctx.persona?.botName) || getConfig().persona.botName || '').toLowerCase();
-  // 群名片常写成「溯溯（Cooper的大肥鱼女仆）」，别人只会喊前面的「溯溯」，
-  // 光比对整串名片会漏掉不带 @ 的那一半。这里把名片前缀和配置里的别名都算进来。
+  const ownText = stripNonSpokenForAlias(text);
+  const ownLower = ownText.toLowerCase();
   const aliases = new Set(['哈基鱼', '大肥鱼', '小鲸鱼', '鲸鱼娘']);
   for (const raw of [ctx.selfNickname, ctx.persona?.botName, getConfig().persona.botName,
     ...(Array.isArray(getConfig().persona?.aliases) ? getConfig().persona.aliases : [])]) {
     const s = String(raw || '').trim();
-    if (!s) continue;
+    if (!s || s.length < 2) continue;
     aliases.add(s.toLowerCase());
     const base = s.split(/[（(]/)[0].trim();
     if (base && base.length >= 2) aliases.add(base.toLowerCase());
@@ -531,15 +541,30 @@ function triggerLabels(entry, ctx) {
   const selfId = String(ctx.selfId || '');
   const mentions = Array.isArray(entry.mentionIds) ? entry.mentionIds.map(String) : [];
   const mentionsSelf = Boolean(selfId) && mentions.includes(selfId);
-  const mentionsOtherOnly = mentions.length > 0 && !mentionsSelf && !mentions.includes('all');
-  const repliesOther = Boolean(entry.reply?.senderId) && (!selfId || String(entry.reply.senderId) !== selfId);
-  const directedToOther = mentionsOtherOnly || (repliesOther && !mentionsSelf);
-  const canInferName = !mentions.length && !text.startsWith('@')
-    && !repliesOther && (entry.reply || !/^\[引用[ 消]/.test(text));
-  const mentioned = canInferName && [...aliases].some((alias) => lower.includes(alias));
-  if (mentioned) labels.push('提到我');
-  if (!directedToOther && (/[?？]$/.test(text.trim()) || /[吗呢]/.test(text))) labels.push('提问');
-  if (text.includes('[拍一拍]')) labels.push('拍一拍');
+  const mentionsAll = mentions.includes('all');
+  const mentionsOtherOnly = mentions.length > 0 && !mentionsSelf && !mentionsAll;
+  const hasReply = Boolean(entry.reply) || /^\[引用[ 消]/.test(text);
+  const repliesSelf = Boolean(selfId) && Boolean(entry.reply?.senderId) && String(entry.reply.senderId) === selfId;
+  // 只要带引用且不是引用我（含原消息作者未解析出来的情况），一律按指向别人处理
+  const repliesOther = hasReply && !repliesSelf;
+  const hasInlineAtOther = !mentionsSelf && !mentionsAll && /(?:^|\s)@[^\s@]+/.test(ownText);
+  const directedToOther = mentionsOtherOnly || (repliesOther && !mentionsSelf) || hasInlineAtOther;
+
+  if (mentionsSelf) labels.push('@我');
+  if (repliesSelf) labels.push('回复我');
+  if (directedToOther) {
+    labels.push('指向别人，非对你');
+  } else {
+    const canInferName = !mentionsSelf && !mentionsAll && !hasInlineAtOther && !hasReply && ownLower.length > 0;
+    const mentioned = canInferName && [...aliases].some((alias) => ownLower.includes(alias));
+    if (mentioned) labels.push('提到我');
+    // 群聊里只对确实指向自己的问句标「直接问我」，不再把普通带「吗/呢」的群友闲聊误标成「提问」
+    const addressedToSelf = ctx.kind !== 'group' || mentionsSelf || repliesSelf || mentioned;
+    if (addressedToSelf && /[?？]$/.test(ownText)) labels.push('直接问我');
+  }
+  if (text.includes('[拍一拍]') && !text.includes('不是拍我') && (text.includes('拍了拍我') || text.includes('拍了拍你'))) {
+    labels.push('拍一拍');
+  }
   return labels;
 }
 

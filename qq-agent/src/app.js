@@ -489,11 +489,17 @@ export function createApp({ log = console.log } = {}) {
 
     let text;
     let reply = null;
+    const mentionNames = {};
     if (segments) {
       [text, reply] = await Promise.all([
         segmentsToText(segments, {
           includeReply: false,
-          resolveAtName: (qq) => kind === 'group' ? resolveAtName(id, qq) : null
+          resolveAtName: async (qq) => {
+            if (kind !== 'group') return null;
+            const name = await resolveAtName(id, qq);
+            if (name) mentionNames[String(qq)] = name;
+            return name;
+          }
         }),
         quotedId ? resolveReply(chatKey, quotedId) : null
       ]);
@@ -519,6 +525,7 @@ export function createApp({ log = console.log } = {}) {
       text: text || (media.length ? '[图片]' : ''),
       reply,
       mentionIds,
+      mentionNames: Object.keys(mentionNames).length ? mentionNames : null,
       media
     });
     emit('chat-update', chatKey);
@@ -573,16 +580,20 @@ export function createApp({ log = console.log } = {}) {
     // 自己拍的拍（send_poke 的 OneBot 回显）不触发处理——与 message_sent 同理，发送时已留档
     if (operatorId && operatorId === onebot.selfId) return;
     const targetId = String(event.target_id ?? event.user_id ?? '');
-    const selfId = onebot.selfId;
+    const selfId = String(onebot.selfId || '');
+    const isTargetSelf = Boolean(selfId) && String(targetId) === selfId;
+    const operatorName = isGroup ? (await resolveAtName(id, operatorId)) || operatorId : operatorId;
     let text;
-    if (String(targetId) === String(selfId)) {
-      text = `[拍一拍] 你拍了拍${isGroup ? '' : '你'}（来自 ${operatorId}）`;
+    if (isTargetSelf) {
+      text = `[拍一拍] ${operatorName} 拍了拍我`;
     } else {
-      const operatorName = isGroup ? (await resolveAtName(id, operatorId)) || operatorId : operatorId;
       const targetName = isGroup ? (await resolveAtName(id, targetId)) || targetId : targetId;
-      text = operatorId === targetId ? `[拍一拍] ${operatorName} 拍了拍自己` : `[拍一拍] ${operatorName} 拍了拍 ${targetName}`;
+      text = operatorId === targetId
+        ? `[拍一拍] ${operatorName} 拍了拍自己（不是拍我）`
+        : `[拍一拍] ${operatorName} 拍了拍 ${targetName}（不是拍我）`;
     }
-    store.appendIncoming(`${isGroup ? 'group' : 'private'}:${id}`, {
+    const chatKey = `${isGroup ? 'group' : 'private'}:${id}`;
+    store.appendIncoming(chatKey, {
       mid: null,
       ts: event.time ? Math.round(Number(event.time) * 1000) : Date.now(),
       senderId: operatorId,
@@ -590,8 +601,20 @@ export function createApp({ log = console.log } = {}) {
       text,
       media: []
     });
-    emit('chat-update', `${isGroup ? 'group' : 'private'}:${id}`);
-    orchestrator.onIncoming(`${isGroup ? 'group' : 'private'}:${id}`);
+    emit('chat-update', chatKey);
+    if (isGroup) {
+      const qh = cfgNow.quietHours || {};
+      if (qh.enabled !== false) {
+        const h = new Date().getHours();
+        const start = Number(qh.start ?? 0) % 24;
+        const end = Number(qh.end ?? 8) % 24;
+        const inQuiet = start === end ? false : (start < end ? (h >= start && h < end) : (h >= start || h < end));
+        if (inQuiet) return;
+      }
+      // 群里只有拍机器人自己时才唤醒，群友互拍只入库作背景
+      if (!isTargetSelf) return;
+    }
+    orchestrator.onIncoming(chatKey);
   }
 
   async function handleOneBotEvent(event) {
@@ -1162,7 +1185,8 @@ export function createApp({ log = console.log } = {}) {
           const r = await chatCompletion({
             messages: [{ role: 'user', content: '请只回复两个字符：pong' }],
             tools: null,
-            temperature: 0
+            temperature: 0,
+            thinking: false
           });
           const reply = typeof r.message.content === 'string' ? r.message.content.slice(0, 100) : '';
           return json(res, 200, { ok: true, model: r.model, reply, latencyMs: Date.now() - startedAt });

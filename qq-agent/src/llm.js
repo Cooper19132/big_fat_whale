@@ -29,7 +29,7 @@ function stripImages(messages) {
   });
 }
 
-export async function chatCompletion({ messages, tools = null, toolChoice = 'auto', temperature = null, signal = null }) {
+export async function chatCompletion({ messages, tools = null, toolChoice = 'auto', temperature = null, thinking = null, signal = null }) {
   const cfg = getConfig().api;
   const body = {
     model: cfg.model,
@@ -39,6 +39,10 @@ export async function chatCompletion({ messages, tools = null, toolChoice = 'aut
   if (tools && tools.length > 0) {
     body.tools = tools;
     body.tool_choice = toolChoice;
+  }
+  const wantThinking = thinking === null ? Boolean(cfg.thinking) : Boolean(thinking);
+  if (wantThinking) {
+    body.thinking = { type: 'enabled' };
   }
   const temp = temperature === null ? (cfg.temperature ?? 0.8) : temperature;
   if (temp !== null && temp !== undefined && Number.isFinite(Number(temp))) body.temperature = Number(temp);
@@ -85,6 +89,15 @@ export async function chatCompletion({ messages, tools = null, toolChoice = 'aut
     const res = await request(body);
     if (res.ok) return await readResponse(res);
     const errorText = await res.text();
+    const thinkingTrouble = res.status === 400
+      && body.thinking
+      && /thinking|unknown field|unrecognized|extra_forbidden|additional properties/i.test(errorText);
+    if (thinkingTrouble) {
+      const { thinking: _dropped, ...withoutThinking } = body;
+      const retry = await request(withoutThinking);
+      if (retry.ok) return await readResponse(retry);
+      await retry.body?.cancel();
+    }
     const imgTrouble = res.status === 400
       && /unsupported image|invalid image|image format/i.test(errorText)
       && messages.some(hasImagePart);

@@ -130,7 +130,7 @@ export class ChatStore {
   }
 
   /** 追加一条收到的消息（未读）。返回写入的条目。 */
-  appendIncoming(chatKey, { mid, ts, senderId, senderName, text, reply = null, mentionIds = null, media = [] }) {
+  appendIncoming(chatKey, { mid, ts, senderId, senderName, text, reply = null, mentionIds = null, mentionNames = null, media = [] }) {
     const st = this.#state(chatKey);
     const entry = {
       id: st.nextLocalId++,
@@ -143,6 +143,7 @@ export class ChatStore {
       read: false,
       reply: reply || null,
       mentionIds,
+      ...(mentionNames && Object.keys(mentionNames).length ? { mentionNames } : {}),
       media: Array.isArray(media) ? media : []
     };
     st.messages.push(entry);

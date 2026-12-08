@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DEFAULT_CONFIG, resolvePersona, setRuntimeConfig } from '../src/config.js';
-import { buildSystemPrompt, buildUserPrompt } from '../src/prompt.js';
+import { buildSystemPrompt, buildTriggerBlock, buildUserPrompt } from '../src/prompt.js';
 import { SendQueue } from '../src/sender.js';
 
 function configure(revision) {
@@ -60,4 +60,35 @@ test('v4 short-reply examples can pass through the text sender', async () => {
     await sender.sendTextBatch('group:1', [text]);
   }
   assert.deepEqual(sent, ['真的假的', '好家伙', '笑死', '？', '草', '嗯', '6']);
+});
+
+test('group trigger labels accurately distinguish self vs other targets', () => {
+  configure('v4');
+  const ctx = { kind: 'group', selfId: '501962981', selfNickname: 'Cooper家的鱼女仆', persona: { botName: '哈基鱼' } };
+  const ts = Date.now();
+  const block = buildTriggerBlock([
+    // 1. @别人 且正文中带了「大肥鱼」或「吗」：必须标指向别人，不得误标提到我/提问
+    { id: 1, mid: 101, ts, senderId: '111', senderName: '甲', mentionIds: ['222'], mentionNames: { '222': '乙' }, text: '@乙 你看大肥鱼刚才说的对吗？' },
+    // 2. 引用未解析出作者的旧消息：按指向别人处理，不误标提到我
+    { id: 2, mid: 102, ts, senderId: '111', senderName: '甲', reply: { mid: '99' }, text: '大肥鱼真的假的？' },
+    // 3. 合并转发正文里出现「哈基鱼」：剥离转发内容后不误标提到我
+    { id: 3, mid: 103, ts, senderId: '111', senderName: '甲', text: '笑死\n[合并转发内容]\n某人：哈基鱼太好笑了' },
+    // 4. 普通群聊带「呢/吗」：不再误标提问
+    { id: 4, mid: 104, ts, senderId: '111', senderName: '甲', text: '我还在吃饭呢' },
+    // 5. 群友互拍：不标拍一拍
+    { id: 5, mid: 105, ts, senderId: '111', senderName: '（拍一拍事件）', text: '[拍一拍] 甲 拍了拍 乙（不是拍我）' },
+    // 6. 真正 @我 + 问句
+    { id: 6, mid: 106, ts, senderId: '111', senderName: '甲', mentionIds: ['501962981'], text: '@Cooper家的鱼女仆 在吗？' }
+  ], ctx);
+
+  const lines = block.split('\n');
+  assert.match(lines[0], /@乙〔QQ 222〕/);
+  assert.match(lines[0], /（指向别人，非对你）/);
+  assert.doesNotMatch(lines[0], /提到我|提问|直接问我/);
+  assert.match(lines[1], /（指向别人，非对你）/);
+  assert.doesNotMatch(lines[1], /提到我/);
+  assert.doesNotMatch(lines[2], /提到我/);
+  assert.doesNotMatch(lines[5], /提问|直接问我/);
+  assert.doesNotMatch(lines[6], /（拍一拍）/);
+  assert.match(lines[7], /（@我\/直接问我）/);
 });

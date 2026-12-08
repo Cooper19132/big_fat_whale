@@ -530,6 +530,7 @@ export class Orchestrator {
       const assistantEntry = {
         role: 'assistant',
         content: typeof msg.content === 'string' ? msg.content : (msg.content ?? null),
+        ...(typeof msg.reasoning_content === 'string' ? { reasoning_content: msg.reasoning_content } : {}),
         tool_calls: msg.tool_calls ?? undefined
       };
       messages.push(assistantEntry);
@@ -883,7 +884,7 @@ export class Orchestrator {
       }
     ];
     const startedAt = Date.now();
-    const res = await chatCompletion({ messages, temperature: 0.2 });
+    const res = await chatCompletion({ messages, temperature: 0.2, thinking: false });
     this.sessions.recordUsage(addUsage({ promptTokens: 0, completionTokens: 0, totalTokens: 0 }, res.usage), { startedAt });
     const text = String(res?.message?.content ?? '').replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '').trim();
     let parsed;
