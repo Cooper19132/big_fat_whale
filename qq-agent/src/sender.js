@@ -98,6 +98,20 @@ export class SendQueue {
     }
     if (!parts.length) throw new Error('消息内容为空');
 
+    const resolveSelfReply = (rid) => {
+      if (rid === undefined || rid === null || String(rid).trim() === '') return null;
+      const midStr = String(rid).trim();
+      const target = typeof this.store?.findByMid === 'function' ? this.store.findByMid(chatKey, midStr) : null;
+      if (!target) return { mid: midStr };
+      const senderId = target.self ? String(this.onebot?.selfId || '') : String(target.senderId || '');
+      return {
+        mid: midStr,
+        sender: target.self ? '我' : String(target.senderName || target.senderId || ''),
+        senderId,
+        text: String(target.text || '').slice(0, 120)
+      };
+    };
+
     const chain = this.#chain(chatKey);
     const promises = [];
     for (let i = 0; i < parts.length; i++) {
@@ -110,12 +124,18 @@ export class SendQueue {
         if (gap > 0) await sleep(gap, undefined, { signal: options.signal });
         options.signal?.throwIfAborted();
         options.onAttempt?.();
+        const replyMid = i === 0 ? options.replyToMessageId : null;
         const data = await this.onebot.sendText(kind, id, text, {
-          replyToMessageId: i === 0 ? options.replyToMessageId : null, // 引用挂在第一条上：回的就是那条
+          replyToMessageId: replyMid, // 引用挂在第一条上：回的就是那条
           atUserId: i === 0 ? options.atUserId : null
         });
         const ts = Date.now();
-        this.store.appendSelf(chatKey, { text, ts });
+        this.store.appendSelf(chatKey, {
+          text,
+          ts,
+          mid: data?.message_id ?? null,
+          reply: resolveSelfReply(replyMid)
+        });
         this.onSent?.({ chatKey, text, messageId: data?.message_id ?? null });
         return { text, messageId: data?.message_id ?? null, at: formatClockTime(ts) };
       }));
@@ -132,6 +152,20 @@ export class SendQueue {
       throw new Error(failed.map((f) => f.error).join('；'));
     }
     return { sent, failed };
+  }
+
+  #resolveReplyMeta(chatKey, rid) {
+    if (rid === undefined || rid === null || String(rid).trim() === '') return null;
+    const midStr = String(rid).trim();
+    const target = typeof this.store?.findByMid === 'function' ? this.store.findByMid(chatKey, midStr) : null;
+    if (!target) return { mid: midStr };
+    const senderId = target.self ? String(this.onebot?.selfId || '') : String(target.senderId || '');
+    return {
+      mid: midStr,
+      sender: target.self ? '我' : String(target.senderName || target.senderId || ''),
+      senderId,
+      text: String(target.text || '').slice(0, 120)
+    };
   }
 
   /** 上传文件到当前会话（产物交付用）。 */
@@ -164,7 +198,12 @@ export class SendQueue {
         atUserId: options.atUserId ?? null
       });
       const ts = Date.now();
-      this.store.appendSelf(chatKey, { text: '[图片]', ts });
+      this.store.appendSelf(chatKey, {
+        text: '[图片]',
+        ts,
+        mid: data?.message_id ?? null,
+        reply: this.#resolveReplyMeta(chatKey, options.replyToMessageId)
+      });
       this.onSent?.({ chatKey, text: '[图片]', messageId: data?.message_id ?? null });
       return { message_id: data?.message_id ?? null };
     });
@@ -185,7 +224,12 @@ export class SendQueue {
         ? await this.onebot.sendImageBuffer(kind, id, options.buffer, imageOptions)
         : await this.onebot.sendSticker(kind, id, sticker.url, imageOptions);
       const ts = Date.now();
-      this.store.appendSelf(chatKey, { text: `[表情包:${sticker.desc || sticker.localNote || sticker.id}]`, ts });
+      this.store.appendSelf(chatKey, {
+        text: `[表情包:${sticker.desc || sticker.localNote || sticker.id}]`,
+        ts,
+        mid: data?.message_id ?? null,
+        reply: this.#resolveReplyMeta(chatKey, options.replyToMessageId)
+      });
       this.onSent?.({ chatKey, text: `[表情包]`, messageId: data?.message_id ?? null, sticker: sticker.id });
       return { message_id: data?.message_id ?? null };
     });

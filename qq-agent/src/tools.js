@@ -46,7 +46,7 @@ function sendOptions(ctx) {
 }
 
 function validateReplyId(ctx, value) {
-  const id = String(value ?? '').trim();
+  const id = String(value ?? '').trim().replace(/^#\s*/, '');
   if (!/^-?[1-9]\d*$/.test(id)) return null;
 
   const matches = (message) => String(message?.mid ?? '') === id;

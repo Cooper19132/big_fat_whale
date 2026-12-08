@@ -1471,7 +1471,7 @@ export function createApp({ log = console.log } = {}) {
         try {
           const chatKey = `${chatTestSendMatch[1]}:${chatTestSendMatch[2]}`;
           const data = await onebot.sendText(chatTestSendMatch[1], chatTestSendMatch[2], text);
-          store.appendSelf(chatKey, { text, ts: Date.now() });
+          store.appendSelf(chatKey, { text, ts: Date.now(), mid: data?.message_id ?? null });
           emit('chat-update', chatKey);
           return json(res, 200, { ok: true, messageId: data?.message_id ?? null });
         } catch (error) {

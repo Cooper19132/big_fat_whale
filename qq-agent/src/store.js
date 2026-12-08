@@ -152,19 +152,19 @@ export class ChatStore {
     return entry;
   }
 
-  /** 记录机器人自己发出的消息（已读）。 */
-  appendSelf(chatKey, { text, ts }) {
+  /** 记录机器人自己发出的消息（已读），保留真实 mid 与引用关系供后续查表与上下文对齐。 */
+  appendSelf(chatKey, { text, ts, mid = null, reply = null }) {
     const st = this.#state(chatKey);
     const entry = {
       id: st.nextLocalId++,
-      mid: null,
+      mid: mid ?? null,
       ts: ts || Date.now(),
       senderId: 'self',
       senderName: '我',
       text: String(text ?? ''),
       self: true,
       read: true,
-      reply: null,
+      reply: reply || null,
       media: []
     };
     st.messages.push(entry);

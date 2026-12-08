@@ -92,3 +92,28 @@ test('group trigger labels accurately distinguish self vs other targets', () => 
   assert.doesNotMatch(lines[6], /（拍一拍）/);
   assert.match(lines[7], /（@我\/直接问我）/);
 });
+
+test('SendQueue persists bot message mid and resolved reply metadata', async () => {
+  configure('v4');
+  const saved = [];
+  const sender = new SendQueue({
+    onebot: {
+      selfId: '501962981',
+      async sendText(_kind, _id, _text, _opts) { return { message_id: 9001 }; }
+    },
+    store: {
+      findByMid(_chatKey, mid) {
+        return String(mid) === '123'
+          ? { mid: 123, senderId: '111', senderName: '甲', text: '原话内容', self: false }
+          : null;
+      },
+      appendSelf(_chatKey, entry) { saved.push(entry); }
+    }
+  });
+  await sender.sendTextBatch('group:1', ['第一句', '第二句'], { replyToMessageId: '123' });
+  assert.equal(saved.length, 2);
+  assert.equal(saved[0].mid, 9001);
+  assert.deepEqual(saved[0].reply, { mid: '123', sender: '甲', senderId: '111', text: '原话内容' });
+  assert.equal(saved[1].mid, 9001);
+  assert.equal(saved[1].reply, null);
+});
